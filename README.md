@@ -9,10 +9,28 @@ full-screen overview made of live window previews.
 
 ## Download
 
-Get `InfiniteDesktop.exe` from the
-[latest release](https://github.com/RRZHD/infinite-desktop/releases/latest). There is no
-installer: run the file. To quit, use the tray icon or `Ctrl+Alt+Q`. Only one copy runs
-at a time: starting it again opens the settings of the copy that is already running.
+| Edition | File | How to start |
+| --- | --- | --- |
+| Windows 10/11 desktop | [InfiniteDesktop.exe](https://github.com/RRZHD/infinite-desktop/releases/latest/download/InfiniteDesktop.exe) | Run the executable. |
+| XREAL Air 2 Ultra | [InfiniteDesktopXreal-room.zip](https://github.com/RRZHD/infinite-desktop/releases/latest/download/InfiniteDesktopXreal-room.zip) | Extract the whole ZIP to one folder. Run **InfiniteDesktopXreal.exe** with the **xreal-room** folder beside it. |
+
+To switch editions, exit the running copy from the tray or press **Ctrl+Alt+Q**.
+
+## XREAL Air 2 Ultra edition
+
+Connect the glasses via USB-C in 1920×1080 2D display mode, exit any running copy of InfiniteDesktop, and launch the XREAL executable. Leave the glasses still for a few seconds to calibrate. Turning your head pans the canvas horizontally and vertically. Tilting your head toward either shoulder counter-rotates the live image on the glasses. Hold a window by its title bar (or its thumbnail in overview), turn your head, then release to place it on the canvas. Opening settings allows continued head panning. Mouse and keyboard input still go to the underlying windows. In extended display mode the canvas spans all active monitors.
+
+The corners show adjacent windows at their original scale. Moving the pointer leaves the windows in place. You can reach all four corners and click the visible part of a window there. The Windows taskbar and Start menu stay at the bottom of the glasses display.
+
+Use `Ctrl+Alt+Space` to pause or resume tracking at your current location, `Ctrl+Alt+H` to reset the desktop position and zoom and use the current tilt as the neutral angle, and `Ctrl+Alt+Q` to exit. The tray menu shows sensor status. The XREAL edition stores its own layout under `%LOCALAPPDATA%\InfiniteDesktopXreal`. Run `build.bat xreal-test` for the desktop and tracking tests, then `tests\xreal_tests.exe --probe` for a live hardware check.
+
+### Room windows
+
+1. Enable the Air 2 Ultra display in Windows at 1920×1080. Press **Ctrl+Alt+B** to switch to a black background and room tracking. Windows initially share a plane 1.5 m from the entry viewpoint.
+2. Click a window, aim the center reticle at a distinct point on a wall or desk and press **Ctrl+Alt+G**. Step sideways about 20–40 cm, aim at the same physical point and press the shortcut again. The center of the selected window is now anchored at the measured position.
+3. Approach, step back or move sideways to change your view. Repeat for other windows. **Ctrl+Alt+B** leaves room mode and clears the session anchors. Both shortcuts can be reassigned in Settings.
+
+The camera and IMU data are processed locally. Windows are hidden during tracking loss. The glasses use the same view for both eyes in their normal 2D display mode. The packaged build includes the required `xreal-room` folder next to the executable. The camera interface MI_03 needs WinUSB. For a source build, run `./xr/package-room.ps1 -ConstructRoot C:/path/to/construct-dx12` in PowerShell with a built Basalt checkout in Construct. After building the XREAL tests, `--room-probe` checks live calibrated poses and `--room-scene-probe` checks rendering, anchoring and pointer input.
 
 ## How it works
 
@@ -24,6 +42,8 @@ modes:
   windows. Use it to look around, rearrange windows and jump to a place.
 
 ## Controls
+
+`Ctrl+Alt+0` returns to 1:1 around the center of the current view. `Ctrl+Alt+A` moves the camera to the active window, including a window already selected in the taskbar.
 
 All hotkeys are global and can be changed in the settings.
 

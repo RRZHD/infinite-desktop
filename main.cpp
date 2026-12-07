@@ -17,6 +17,13 @@
 
 #include "src/id_common.h"   // типы, inline-глобалы, прототипы (модули — отдельные .cpp)
 
+#ifdef INFINITE_DESKTOP_XREAL
+#include "src/id_xreal.h"
+#include "src/id_xreal_room.h"
+#include "xr/RoomTracker.h"
+#include "src/id_xreal_pointer.h"
+#endif
+
 // ---------- Кадр анимации и точка входа ----------
 
 // Троттлинг обновления миникарты: ~60 Гц достаточно, чаще — только гонять DWM.
@@ -83,6 +90,32 @@ static bool RecheckParkedWindows(AppState& app) {
 }
 
 static bool FrameTick(AppState& app, double dt) {
+#ifdef INFINITE_DESKTOP_XREAL
+    int lookX, lookY;
+    const bool interacting = XrPanSuspended(app, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    if (XrealRoomActive()) { lookX=lookY=0; DrawXrealRoll(0); }
+    else {
+        XrealPan(interacting, lookX, lookY);
+        if (XrealStatus() == XrStatus::Tracking) DrawXrealRoll(XrealRollDegrees());
+        else CloseXrealRoll();
+    }
+    if (app.overview) {
+        app.axCX -= lookX;
+        app.axCY -= lookY;
+        if ((lookX || lookY) && app.ovDragHwnd && GetCapture() == app.ov) {
+            POINT pt;
+            if (GetCursorPos(&pt)) {
+                pt = XrealPointer::CapturedSource(app.ov,pt);
+                if (ScreenToClient(app.ov,&pt)) UpdateOverviewGrip(app,pt.x,pt.y);
+            }
+        }
+    } else {
+        app.camX += lookX;
+        app.camY += lookY;
+        app.targetX += lookX;
+        app.targetY += lookY;
+    }
+#endif
     ApplyWheelInput(app);   // колесо и тачпад, накопленные hook-потоком
     bool dragging = app.dragging.load(std::memory_order_acquire);
     long dragDx = app.dragDeltaX.exchange(0, std::memory_order_acq_rel);
@@ -149,6 +182,12 @@ static bool FrameTick(AppState& app, double dt) {
     // из живых превью окон, а настоящие окна догоняет рабочий поток (см. id_glide.cpp).
     // Движение закончилось — окна встают на места, слой превью убирается.
     bool moving = dragging || fabs(app.targetX - app.camX) > 0.5 || fabs(app.targetY - app.camY) > 0.5;
+#ifdef INFINITE_DESKTOP_XREAL
+    if (app.xrHeldWindow) {
+        moving = false;
+        EndGlide(app);
+    }
+#endif
     if (!app.glide && moving && app.glideEnabled && !app.glideBroken && !BeginGlide(app))
         app.glideBroken = true;   // слой не создаётся — дальше двигаем окна напрямую, как раньше
     if (app.glide) {
@@ -186,7 +225,14 @@ static bool FrameTick(AppState& app, double dt) {
         app.lastCamX = app.camX; app.lastCamY = app.camY;
         RepositionAll(app);        // реальные окна — каждый кадр (вплоть до частоты монитора)
         RefreshHudThrottled(app);
-    } else if (!dragging) {
+    }
+#ifdef INFINITE_DESKTOP_XREAL
+    // Continuous head motion can span minutes. Discover newly opened windows
+    // and save the layout even while the viewport is moving.
+    if (!dragging) {
+#else
+    else if (!dragging) {
+#endif
         DWORD now = GetTickCount();
         if (now - app.lastSyncTick >= 300) {                 // периодическая синхронизация
             app.lastSyncTick = now;
@@ -230,13 +276,26 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
 }
 
 // ---------- main ----------
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR args, int) {
+#ifdef INFINITE_DESKTOP_XREAL
+    constexpr wchar_t trackerArg[]=L"--xreal-room-tracker ";
+    if(!wcsncmp(args,trackerArg,_countof(trackerArg)-1))
+        return RoomTrackerChild(wcstoul(args+_countof(trackerArg)-1,nullptr,10));
+#endif
     // Один экземпляр: два процесса двигали бы одни и те же окна каждый своей камерой и
     // по очереди «возвращали» бы Snap и иконки не в то состояние. Повторный запуск просит
     // работающий экземпляр показать настройки — так видно, что программа уже запущена.
     ScopedHandle instance(CreateMutexW(nullptr, FALSE, L"Local\\InfiniteDesktop.SingleInstance"));
     if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND hud = FindWindowW(L"InfiniteDesktopHUD", nullptr)) {
+#ifdef INFINITE_DESKTOP_XREAL
+            if (!GetPropW(hud, L"InfiniteDesktopXreal")) {
+                InitLanguage();
+                MessageBoxW(nullptr, Tr(S_XR_INSTANCE),
+                            L"InfiniteDesktop · XREAL", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+#endif
             DWORD pid = 0;
             GetWindowThreadProcessId(hud, &pid);
             AllowSetForegroundWindow(pid);
@@ -272,7 +331,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         L"InfiniteDesktopOverview", L"", WS_POPUP,
         app.vsX, app.vsY, app.vsW, app.vsH,
         nullptr, nullptr, hInst, nullptr);
-    CreateOverviewBackdrop(app, hInst);   // подложка живых обоев + прозрачность окна обзора
+    CreateOverviewBackdrop(app, hInst);
+#ifdef INFINITE_DESKTOP_XREAL
+    LeaveShellVisible(app);
+#endif
 
     RegClass(hInst, L"InfiniteDesktopHUD", HudProc, IDC_HAND);
     app.hud = CreateWindowExW(
@@ -283,6 +345,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         nullptr, nullptr, hInst, nullptr);
     SetLayeredWindowAttributes(app.hud, 0, HUD_ALPHA, LWA_ALPHA);  // полупрозрачность
     ApplyWin11Style(app, app.hud);
+#ifdef INFINITE_DESKTOP_XREAL
+    SetPropW(app.hud, L"InfiniteDesktopXreal", reinterpret_cast<HANDLE>(1));
+    app.moveMaximized = true;
+#endif
     LoadUiCfg(app);   // сохранённый угол миникарты
     PlaceHud(app);    // разместить в выбранном углу
     // Иконка в трее: настройки, переключатели, выход. Переживает перезапуск Explorer.
@@ -303,6 +369,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     LoadHotkeys(app);          // переопределение из файла (если есть)
     RegisterAllHotkeys(app);   // зарегистрировать все
 
+#ifdef INFINITE_DESKTOP_XREAL
+    app.xrPauseKeyRegistered = RegisterHotKey(app.hud, XrPauseKey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != FALSE;
+    StartXreal(ConfigPath(L"gyro-bias.txt").c_str());
+#endif
     RebuildWindowList(app);
     LoadLayout(app);          // прошлая раскладка (если есть)
     LoadMarks(app);           // закладки камеры (если есть)
@@ -371,6 +441,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
                       app.moveSizeHwnd != nullptr ||          // тащат окно — карта следит покадрово
                       fabs(app.targetX - app.camX) > 0.5 || fabs(app.targetY - app.camY) > 0.5 ||
                       fabs(app.zoomTarget - app.zoom) > 0.001 || WheelInputPending(app);
+#ifdef INFINITE_DESKTOP_XREAL
+        active = active || XrealRoomActive() || XrealStatus() == XrStatus::Tracking;
+#endif
         if (active) {
             prev = now;
             // Первый кадр после покоя: dt — это время сна, а не кадра. Без ограничения
@@ -423,6 +496,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         ScopedHandle ht(app.hookThread.release());
         WaitForSingleObject(ht, 1000);
     }
+#ifdef INFINITE_DESKTOP_XREAL
+    CloseXrealRoll();
+    EndXrealRoom();
+    StopXreal();
+    if (app.xrPauseKeyRegistered) UnregisterHotKey(app.hud, XrPauseKey);
+#endif
     RestoreSnap(app);          // вернуть прежнее состояние Aero Snap (и привязки)
     RestoreDesktopIcons(app);  // вернуть ярлыки рабочего стола
 

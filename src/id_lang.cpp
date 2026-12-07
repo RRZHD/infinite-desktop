@@ -13,7 +13,11 @@ static const StrRow STRINGS[] = {
     /* S_KEY_PAN_RIGHT   */ { L"Панорама вправо",      L"Pan right" },
     /* S_KEY_PAN_UP      */ { L"Панорама вверх",       L"Pan up" },
     /* S_KEY_PAN_DOWN    */ { L"Панорама вниз",        L"Pan down" },
+#ifdef INFINITE_DESKTOP_XREAL
+    /* S_KEY_HOME        */ { L"Сброс угла и положения стола", L"Reset desktop angle and position" },
+#else
     /* S_KEY_HOME        */ { L"Домой (камера 0,0)",   L"Home (camera 0,0)" },
+#endif
     /* S_KEY_MAP         */ { L"Миникарта вкл/выкл",   L"Toggle minimap" },
     /* S_KEY_REFRESH     */ { L"Пересобрать окна",     L"Rebuild window list" },
     /* S_KEY_QUIT        */ { L"Выход",                L"Quit" },
@@ -62,6 +66,20 @@ static const StrRow STRINGS[] = {
     /* S_MAP_TIP         */ { L"ЛКМ — перелёт · ⚙ — настройки", L"Click — jump · ⚙ — settings" },
     /* S_OV_HINT_FMT     */ { L"Обзор  %d%%   клик по окну — нажать • клик по фону — приблизить • колесо — зум • СКМ — двигать",
                               L"Overview  %d%%   click a window — press • click background — zoom in • wheel — zoom • middle button — pan" },
+    { L"Вернуть масштаб 1:1", L"Return to 1:1 zoom" },
+    { L"Перейти к активному окну", L"Go to active window" },
+#ifdef INFINITE_DESKTOP_XREAL
+    { L"XREAL · пауза", L"XREAL · paused" },
+    { L"XREAL · отслеживание головы", L"XREAL · head tracking active" },
+    { L"XREAL · ожидание датчиков", L"XREAL · waiting for sensors" },
+    { L"Продолжить отслеживание", L"Resume tracking" },
+    { L"Приостановить отслеживание", L"Pause tracking" },
+    { L"Сброс угла и положения стола", L"Reset desktop angle and position" },
+    { L"Закройте обычный InfiniteDesktop через меню в трее и снова запустите версию XREAL.",
+      L"Exit InfiniteDesktop from its tray menu, then start the XREAL edition again." },
+    {L"Окна в комнате · чёрный фон",L"Room windows · black background"},
+    {L"Привязать окно к точке",L"Anchor window at a point"},
+#endif
 };
 static_assert(sizeof(STRINGS) / sizeof(STRINGS[0]) == S_COUNT, "STRINGS must match StrId");
 

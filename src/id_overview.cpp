@@ -2,6 +2,9 @@
 // Часть InfiniteDesktop.
 
 #include "id_common.h"
+#ifdef INFINITE_DESKTOP_XREAL
+#include "id_xreal_pointer.h"
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -18,6 +21,30 @@ RECT VisWorld(const TrackedWin& w) {
              w.world.right - w.vm.right, w.world.bottom - w.vm.bottom };
 }
 
+#ifdef INFINITE_DESKTOP_XREAL
+void LeaveShellVisible(AppState& app) {
+    // Limit both overview layers to Windows work areas. The actual taskbar
+    // remains live and clickable on each monitor at every zoom level.
+    struct Areas { HRGN region; int x, y; } areas{CreateRectRgn(0,0,0,0), app.vsX, app.vsY};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto& areas = *reinterpret_cast<Areas*>(data);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(m, &info)) {
+            OffsetRect(&info.rcWork, -areas.x, -areas.y);
+            HRGN one = CreateRectRgnIndirect(&info.rcWork);
+            CombineRgn(areas.region, areas.region, one, RGN_OR);
+            DeleteObject(one);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&areas));
+    for (HWND h : {app.ov, app.ovBack}) if (h) {
+        HRGN r = CreateRectRgn(0,0,0,0);
+        CombineRgn(r, areas.region, nullptr, RGN_COPY);
+        if (!SetWindowRgn(h,r,TRUE)) DeleteObject(r);
+    }
+    DeleteObject(areas.region);
+}
+#endif
 void ShowOverview(AppState& app) {
     if (app.overview) return;
     // Над каким окном колесо запустило зум — в лог, по разу на окно: если зум сработает
@@ -785,9 +812,9 @@ static HWND OvHitTest(AppState& app, double cx, double cy) {
         double r = OvClientX(app, vw.right), b = OvClientY(app, vw.bottom);
         return cx >= l && cx <= r && cy >= t && cy <= b;
     };
-    for (int zi = (int)app.ovZ.size() - 1; zi >= 0; --zi)
+    for (HWND h : app.ovZ)  // EnumWindows stores the foreground thumbnail first.
         for (auto& w : app.wins)
-            if (w.hwnd == app.ovZ[zi] && inside(w)) return w.hwnd;
+            if (w.hwnd == h && inside(w)) return w.hwnd;
     // Окна, появившиеся уже в обзоре (открыты кликом изнутри): в ovZ их нет — они сверху.
     for (auto& w : app.wins)
         if (std::find(app.ovZ.begin(), app.ovZ.end(), w.hwnd) == app.ovZ.end() && inside(w)) return w.hwnd;
@@ -864,7 +891,22 @@ static void ClickIntoWindow(AppState& app, HWND h, double cx, double cy, bool ri
         SetWindowPos(h, nullptr, cur.left, cur.top, 0, 0, F | SWP_NOZORDER);
 }
 
+void UpdateOverviewGrip(AppState& app, double cx, double cy) {
+    for (auto& w : app.wins) if (w.hwnd == app.ovDragHwnd) {
+        const double left = OvWorldX(app, cx) - app.ovGrabX;
+        const double top = OvWorldY(app, cy) - app.ovGrabY;
+        if (!app.ovDragMoved && fabs(left - w.world.left) * app.zoom <= 3 &&
+            fabs(top - w.world.top) * app.zoom <= 3) return;
+        app.ovDragMoved = true;
+        OffsetRect(&w.world, (LONG)llround(left) - w.world.left, (LONG)llround(top) - w.world.top);
+        return;
+    }
+}
+
 LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+#ifdef INFINITE_DESKTOP_XREAL
+    lp = XrealPointer::CapturedClient(hwnd,msg,lp);
+#endif
     AppState& app = *g_app;
     // Плавная панорама: слой живёт доли секунды и только показывает — клики обзора
     // (нажать окно, вернуться в 1:1) на нём не работают, курсор обычный.
@@ -920,13 +962,7 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Окно ведём по абсолютному положению курсора: точка захвата остаётся под
                 // ним. Раньше складывались округлённые сдвиги каждого события — остатки
                 // терялись, и окно расходилось с курсором на несколько пикселей.
-                for (auto& w : app.wins) if (w.hwnd == app.ovDragHwnd) {
-                    LONG ww = w.world.right - w.world.left, wh = w.world.bottom - w.world.top;
-                    LONG nl = (LONG)llround(OvWorldX(app, cx) - app.ovGrabX);
-                    LONG nt = (LONG)llround(OvWorldY(app, cy) - app.ovGrabY);
-                    w.world = { nl, nt, nl + ww, nt + wh };
-                    break;
-                }
+                UpdateOverviewGrip(app, cx, cy);
             } else {
                 app.axCX += ddx; app.axCY += ddy;   // тащим фон => панорама обзора
             }
@@ -934,6 +970,10 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app.ovDragLast.x = (LONG)cx; app.ovDragLast.y = (LONG)cy;
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        app.ovDragHwnd = nullptr;
+        app.ovDragMoved = false;
+        return 0;
     case WM_LBUTTONUP: {
         bool moved = app.ovDragMoved;
         HWND hit = app.ovDragHwnd;                 // окно, на котором нажали (или nullptr — фон)

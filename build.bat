@@ -38,6 +38,8 @@ set "LIB=%MSVC%\lib\x64;%LIBD%\um\x64;%LIBD%\ucrt\x64"
 set "PATH=%MSVC%\bin\Hostx64\x64;%PATH%"
 
 cd /d "%~dp0"
+if /i "%~1"=="xreal" goto :xreal
+if /i "%~1"=="xreal-test" goto :xreal
 if /i "%~1"=="test" goto :test
 cl /nologo /std:c++17 /utf-8 /EHsc /O2 /W3 /DUNICODE /D_UNICODE main.cpp src\*.cpp /Fe:InfiniteDesktop.exe /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 (
@@ -62,3 +64,18 @@ if errorlevel 1 (
     exit /b 1
 )
 echo [+] Tests passed
+exit /b 0
+
+:xreal
+if not exist xr\obj mkdir xr\obj
+set "XRFLAGS=/nologo /MP4 /std:c++20 /MT /utf-8 /EHsc /O2 /W3 /I . /I "%INCD%\cppwinrt" /DUNICODE /D_UNICODE /DINFINITE_DESKTOP_XREAL"
+if /i "%~1"=="xreal-test" goto :xrtest
+cl %XRFLAGS% main.cpp src\*.cpp xr\*.cpp /Fo:xr\obj\ /Fe:InfiniteDesktopXreal.exe /link /SUBSYSTEM:WINDOWS
+exit /b %errorlevel%
+
+:xrtest
+if not exist tests\xrobj mkdir tests\xrobj
+cl %XRFLAGS% /DINFINITE_DESKTOP_XREAL_TEST tests\tests.cpp tests\bench.cpp tests\xreal_tests.cpp src\*.cpp xr\*.cpp /Fo:tests\xrobj\ /Fe:tests\xreal_tests.exe /link /SUBSYSTEM:CONSOLE
+if errorlevel 1 exit /b 1
+tests\xreal_tests.exe
+exit /b %errorlevel%

@@ -2,9 +2,13 @@
 // Часть InfiniteDesktop.
 
 #include "id_common.h"
+#ifdef INFINITE_DESKTOP_XREAL
+#include "id_xreal.h"
+#include "id_xreal_room.h"
+#endif
 
 static const UINT TRAY_ID = 1;
-enum { TM_SETTINGS = 1, TM_MAP, TM_PREVIEW, TM_REFRESH, TM_EXIT };
+enum { TM_SETTINGS = 1, TM_MAP, TM_PREVIEW, TM_REFRESH, TM_EXIT, TM_XR_PAUSE, TM_XR_CENTER, TM_ROOM };
 
 // Иконка рисуется кодом — в сборке нет ресурсов (plain cl). Образ тот же, что на
 // миникарте: акцентный квадрат, в нём рамка вьюпорта и окошко. Альфа берётся из
@@ -65,6 +69,9 @@ void AddTrayIcon(AppState& app) {
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = app.trayIcon;
     lstrcpynW(nid.szTip, Tr(S_TRAY_TIP), ARRAYSIZE(nid.szTip));
+#ifdef INFINITE_DESKTOP_XREAL
+    wcscpy_s(nid.szTip, L"InfiniteDesktop · XREAL Air 2 Ultra");
+#endif
     if (app.trayAdded) { Shell_NotifyIconW(NIM_MODIFY, &nid); return; }
     app.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     nid.uVersion = NOTIFYICON_VERSION_4;   // координаты и событие — в одном сообщении
@@ -110,6 +117,18 @@ static void ShowTrayMenu(AppState& app, int x, int y) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (app.hudVisible ? MF_CHECKED : 0), TM_MAP,     Tr(S_MENU_MAP));
     AppendMenuW(m, MF_STRING | (app.previewsOn ? MF_CHECKED : 0), TM_PREVIEW, Tr(S_MENU_PREVIEW));
+#ifdef INFINITE_DESKTOP_XREAL
+    const auto status = XrealStatus();
+    StrId state = status == XrStatus::Paused ? S_XR_PAUSED :
+        status == XrStatus::Tracking ? S_XR_TRACKING : S_XR_WAITING;
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (!XrealRoomActive()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, Tr(state));
+    AppendMenuW(m,MF_STRING | (XrealRoomActive()?MF_CHECKED:0),TM_ROOM,Tr(S_ROOM));
+    std::wstring action = Tr(status == XrStatus::Paused ? S_XR_RESUME : S_XR_PAUSE);
+    if (app.xrPauseKeyRegistered) action += L"\tCtrl+Alt+Space";
+    if(!XrealRoomActive()) AppendMenuW(m, MF_STRING, TM_XR_PAUSE, action.c_str());
+    AppendMenuW(m, MF_STRING, TM_XR_CENTER, Tr(S_XR_HOME));
+#endif
     AppendMenuW(m, MF_STRING, TM_REFRESH, Tr(S_MENU_REFRESH));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, TM_EXIT, Tr(S_MENU_EXIT));
@@ -125,6 +144,11 @@ static void ShowTrayMenu(AppState& app, int x, int y) {
     case TM_MAP:      ToggleMinimap(app); break;
     case TM_PREVIEW:  TogglePreviews(app); break;
     case TM_REFRESH:  RebuildWindowList(app); RepositionAll(app); break;
+#ifdef INFINITE_DESKTOP_XREAL
+    case TM_ROOM: ToggleXrealRoom(); break;
+    case TM_XR_PAUSE: ToggleXreal(); break;
+    case TM_XR_CENTER: GoHome(app); break;
+#endif
     case TM_EXIT:     PostQuitMessage(0); break;
     }
 }

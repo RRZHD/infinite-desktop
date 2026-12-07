@@ -2,6 +2,9 @@
 // Часть InfiniteDesktop.
 
 #include "id_common.h"
+#ifdef INFINITE_DESKTOP_XREAL
+#include "id_xreal_pointer.h"
+#endif
 
 // ---------- Что под курсором ----------
 static bool ClassIs(HWND h, const wchar_t* a, const wchar_t* b) {
@@ -93,78 +96,106 @@ static void WakeMain(AppState& app) {
 }
 
 // ---------- Глобальный hook СКМ/колеса ----------
+bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data) {
+    switch (msg) {
+    case WM_MBUTTONDOWN: {
+        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        // Панораму берём над пустым столом / в обзоре / по Ctrl+СКМ — либо везде,
+        // если включён режим «СКМ в любом окне» (настройки). Иначе над окном
+        // приложения (Blender, браузер) СКМ уходит в само приложение.
+        // Исключение для режима «в любом окне» — панель задач: средний клик по её
+        // кнопкам (новый экземпляр, закрытие, моды Windhawk) должен доходить до неё.
+        bool anywhere = app.mmbAnywhere.load(std::memory_order_relaxed) && !IsTaskbar(under);
+        if (app.overview || ctrl || anywhere || IsDesktopClass(app, under)) {
+            app.dragDeltaX.store(0, std::memory_order_relaxed);
+            app.dragDeltaY.store(0, std::memory_order_relaxed);
+            app.dragging.store(true, std::memory_order_release);
+            app.lastMouse.store((ULONGLONG(DWORD(at.x)) << 32) | DWORD(at.y));
+            WakeMain(app);
+            return 1;             // поглощаем только когда сами панорамим
+        }
+        break;                    // иначе СКМ — в приложение
+    }
+    case WM_MOUSEMOVE:
+        if (app.dragging.load(std::memory_order_acquire)) {
+            auto last = app.lastMouse.exchange((ULONGLONG(DWORD(at.x)) << 32) | DWORD(at.y));
+            int dx = at.x - LONG(last >> 32);
+            int dy = at.y - LONG(last);
+            app.dragDeltaX.fetch_add(dx, std::memory_order_relaxed);
+            app.dragDeltaY.fetch_add(dy, std::memory_order_relaxed);
+            // НЕ поглощаем move — иначе системный курсор замирает на месте.
+        }
+        break;
+    case WM_MOUSEWHEEL: {
+        if (app.dragging.load(std::memory_order_acquire)) return 1;   // во время панорамы СКМ колесо не зумит
+        int delta = (short)HIWORD(data);
+        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool inOverview = app.overview;
+        bool onDesk = inOverview || IsDesktopClass(app, under);
+        if (!onDesk) break;                              // внутри приложения — обычная прокрутка
+        // Колесо мыши отправляет >= WHEEL_DELTA на клик. Мелкая дельта тачпада — панорама.
+        bool mouseWheel = (abs(delta) >= WHEEL_DELTA);
+        if (ctrl || mouseWheel) {                        // зум
+            if (under) app.zoomSrc.store(under, std::memory_order_relaxed);   // для wall.log
+            long long packed = ((long long)at.x << 32) | (unsigned int)at.y;
+            app.wheelZoomPt.store(packed, std::memory_order_release);
+            app.wheelZoom.fetch_add(delta, std::memory_order_acq_rel);
+        } else {
+            app.wheelPanY.fetch_add(delta, std::memory_order_relaxed);   // 2 пальца верт. => панорама
+        }
+        WakeMain(app);
+        return 1;
+    }
+    case WM_MOUSEHWHEEL: {
+        if (app.dragging.load(std::memory_order_acquire)) return 1;   // во время панорамы СКМ колесо не зумит
+        bool onDesk = app.overview || IsDesktopClass(app, under);
+        if (onDesk) {                                                 // 2 пальца гориз.
+            app.wheelPanX.fetch_add((short)HIWORD(data), std::memory_order_relaxed);
+            WakeMain(app);
+            return 1;
+        }
+        break;
+    }
+    case WM_MBUTTONUP:
+        if (app.dragging.load(std::memory_order_acquire)) {
+            app.dragging.store(false, std::memory_order_release);
+            return 1;
+        }
+        break;
+    }
+    return false;
+}
+
 LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
     AppState& app = *g_app;
     if (code == HC_ACTION) {
         MSLLHOOKSTRUCT* m = (MSLLHOOKSTRUCT*)lp;
+#ifdef INFINITE_DESKTOP_XREAL
+        if (HWND layer = XrealPointerLayer(m->pt)) {
+            if (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL) {
+                WPARAM keys = MAKEWPARAM(XrealMouseKeys(), HIWORD(m->mouseData));
+                PostMessageW(layer, UINT(wp), keys, MAKELPARAM(m->pt.x, m->pt.y));
+                return 1;
+            }
+            return CallNextHookEx(app.mouseHook, code, wp, lp);
+        }
+#endif
+#ifdef INFINITE_DESKTOP_XREAL
         switch (wp) {
-        case WM_MBUTTONDOWN: {
-            bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            // Панораму берём над пустым столом / в обзоре / по Ctrl+СКМ — либо везде,
-            // если включён режим «СКМ в любом окне» (настройки). Иначе над окном
-            // приложения (Blender, браузер) СКМ уходит в само приложение.
-            // Исключение для режима «в любом окне» — панель задач: средний клик по её
-            // кнопкам (новый экземпляр, закрытие, моды Windhawk) должен доходить до неё.
-            HWND under = WindowFromPoint(m->pt);
-            bool anywhere = app.mmbAnywhere.load(std::memory_order_relaxed) && !IsTaskbar(under);
-            if (app.overview || ctrl || anywhere || IsDesktopClass(app, under)) {
-                app.dragDeltaX.store(0, std::memory_order_relaxed);
-                app.dragDeltaY.store(0, std::memory_order_relaxed);
-                app.dragging.store(true, std::memory_order_release);
-                app.lastMouse = m->pt;
-                WakeMain(app);
-                return 1;             // поглощаем только когда сами панорамим
-            }
-            break;                    // иначе СКМ — в приложение
-        }
-        case WM_MOUSEMOVE:
-            if (app.dragging.load(std::memory_order_acquire)) {
-                int dx = m->pt.x - app.lastMouse.x;
-                int dy = m->pt.y - app.lastMouse.y;
-                app.lastMouse = m->pt;
-                app.dragDeltaX.fetch_add(dx, std::memory_order_relaxed);
-                app.dragDeltaY.fetch_add(dy, std::memory_order_relaxed);
-                // НЕ поглощаем move — иначе системный курсор замирает на месте.
-            }
-            break;
-        case WM_MOUSEWHEEL: {
-            if (app.dragging.load(std::memory_order_acquire)) return 1;   // во время панорамы СКМ колесо не зумит
-            int delta = (short)HIWORD(m->mouseData);
-            bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool inOverview = app.overview;
-            HWND under = inOverview ? nullptr : WindowFromPoint(m->pt);
-            bool onDesk = inOverview || IsDesktopClass(app, under);
-            if (!onDesk) break;                              // внутри приложения — обычная прокрутка
-            // Колесо мыши отправляет >= WHEEL_DELTA на клик. Мелкая дельта тачпада — панорама.
-            bool mouseWheel = (abs(delta) >= WHEEL_DELTA);
-            if (ctrl || mouseWheel) {                        // зум
-                if (under) app.zoomSrc.store(under, std::memory_order_relaxed);   // для wall.log
-                long long packed = ((long long)m->pt.x << 32) | (unsigned int)m->pt.y;
-                app.wheelZoomPt.store(packed, std::memory_order_release);
-                app.wheelZoom.fetch_add(delta, std::memory_order_acq_rel);
-            } else {
-                app.wheelPanY.fetch_add(delta, std::memory_order_relaxed);   // 2 пальца верт. => панорама
-            }
-            WakeMain(app);
-            return 1;
-        }
-        case WM_MOUSEHWHEEL: {
-            if (app.dragging.load(std::memory_order_acquire)) return 1;   // во время панорамы СКМ колесо не зумит
-            bool onDesk = app.overview || IsDesktopClass(app, WindowFromPoint(m->pt));
-            if (onDesk) {                                                 // 2 пальца гориз.
-                app.wheelPanX.fetch_add((short)HIWORD(m->mouseData), std::memory_order_relaxed);
-                WakeMain(app);
-                return 1;
-            }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+            // Snapshot the hit before the native move loop begins. All application
+            // state and cross-process hit testing stay on the main thread.
+            if (app.hud) PostMessageW(app.hud, WM_XR_GRIP,
+                wp == WM_LBUTTONDOWN ? reinterpret_cast<WPARAM>(WindowFromPoint(m->pt)) : 0,
+                MAKELPARAM(m->pt.x, m->pt.y));
             break;
         }
-        case WM_MBUTTONUP:
-            if (app.dragging.load(std::memory_order_acquire)) {
-                app.dragging.store(false, std::memory_order_release);
-                return 1;
-            }
-            break;
-        }
+#endif
+        HWND under = nullptr;
+        if (wp == WM_MBUTTONDOWN || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL)
+            under = WindowFromPoint(m->pt);
+        if (HandleCanvasMouse(app, UINT(wp), m->pt, under, m->mouseData)) return 1;
     }
     return CallNextHookEx(app.mouseHook, code, wp, lp);
 }

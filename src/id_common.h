@@ -165,7 +165,12 @@ enum {
     // две групповые строки (модификаторы + цифра 1…9), регистрируются все 18 хоткеев.
     HK_MARK1, HK_MARK2, HK_MARK3, HK_MARK4, HK_MARK5, HK_MARK6, HK_MARK7, HK_MARK8, HK_MARK9,
     HK_GOTO1, HK_GOTO2, HK_GOTO3, HK_GOTO4, HK_GOTO5, HK_GOTO6, HK_GOTO7, HK_GOTO8, HK_GOTO9,
-    HK_LAST = HK_GOTO9
+    HK_ZOOM_RESET, HK_ACTIVE,
+#ifdef INFINITE_DESKTOP_XREAL
+    HK_ROOM, HK_ROOM_ANCHOR, HK_LAST=HK_ROOM_ANCHOR
+#else
+    HK_LAST=HK_ACTIVE
+#endif
 };
 const int MARK_COUNT = 9;
 struct CamMark { double x = 0, y = 0; bool set = false; };
@@ -181,7 +186,10 @@ enum StrId {
     S_ERR_NEED_DIGIT, S_ERR_TAKEN, S_ERR_SYSTEM_TAKEN, S_SEC_HOTKEYS, S_SEC_MARKS, S_SEC_BEHAVIOR, S_OPT_CORNER,
     S_OPT_MMB, S_OPT_MAXMOVE, S_OPT_GLIDE, S_RESET, S_SETTINGS_TITLE, S_SETTINGS_HINT, S_CAP_KEYS, S_CAP_DIGIT,
     S_TRAY_TIP, S_MENU_SETTINGS, S_MENU_MAP, S_MENU_PREVIEW, S_MENU_REFRESH, S_MENU_EXIT,
-    S_MAP_TIP, S_OV_HINT_FMT,
+    S_MAP_TIP, S_OV_HINT_FMT, S_ZOOM_RESET, S_ACTIVE,
+#ifdef INFINITE_DESKTOP_XREAL
+    S_XR_PAUSED, S_XR_TRACKING, S_XR_WAITING, S_XR_RESUME, S_XR_PAUSE, S_XR_HOME, S_XR_INSTANCE, S_ROOM, S_ROOM_ANCHOR,
+#endif
     S_COUNT
 };
 
@@ -198,6 +206,9 @@ struct Theme {
              text = 0, muted = 0, accent = 0, accentInk = 0, accentSoft = 0, onAccent = 0,
              danger = 0, warning = 0, success = 0;
 };
+#ifdef INFINITE_DESKTOP_XREAL
+constexpr UINT WM_XR_GRIP = WM_APP + 3;
+#endif
 #define WM_TRAY (WM_APP + 1)   // сообщения иконки в трее (окно-владелец — миникарта)
 #define WM_SHOWSETTINGS (WM_APP + 2)   // второй запуск программы просит первый показать настройки
 
@@ -242,6 +253,12 @@ struct AppState {
     // Развёрнутые окна двигаются с холстом (иначе — приклеены к монитору и панорама
     // под ними визуально стоит). При выходе такие окна пересобираются на ближайшем мониторе.
     bool moveMaximized = false;
+#ifdef INFINITE_DESKTOP_XREAL
+    bool xrProjectedMove = false;
+    HWND xrHeldWindow = nullptr;
+    HWND xrMoveCandidate = nullptr;
+    bool xrPauseKeyRegistered = false;
+#endif
     bool hudDrag = false;                  // зажата ЛКМ на миникарте (перетаскивание)
     DWORD lastHudTick = 0, lastSyncTick = 0;  // троттлинг миникарты/синхронизации по времени
     KeyBind keys[HK_LAST + 1];  // индекс = HK_*
@@ -262,7 +279,7 @@ struct AppState {
     ScopedHandle hookThread;
     DWORD      hookThreadId = 0;
     std::atomic_bool dragging = false;
-    POINT      lastMouse = {};
+    std::atomic<ULONGLONG> lastMouse{0};
     std::atomic<long> dragDeltaX = 0;
     std::atomic<long> dragDeltaY = 0;
     // Колесо и тачпад: hook-поток только копит дельты, применяет их главный поток в кадре
@@ -338,6 +355,7 @@ struct AppState {
     std::vector<HWND>     ovZ;             // z-порядок окон в обзоре
     std::vector<SavedWin> saved;           // загруженная раскладка
     HWINEVENTHOOK winEventHook = nullptr;  // hook активации/перетаскивания окна
+    HWND lastActiveWindow = nullptr;
     HWND moveSizeHwnd = nullptr;           // окно, которое пользователь сейчас тащит/ресайзит мышью
                                            // (между EVENT_SYSTEM_MOVESIZESTART и ...END); nullptr — никакое
     BOOL prevWinArranging = TRUE;          // прежнее состояние Aero Snap
@@ -387,6 +405,7 @@ inline double OvWorldY(const AppState& app, double cy)  { return app.axWY + (cy 
 // Только межмодульный API: используемое в одном файле объявлено static в нём же
 // и сюда не вынесено.
 // id_input.cpp — колёсный зум и глобальный хук мыши ( MouseProc нужен id_procs.cpp )
+bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data);
 LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp);
 bool WheelInputPending(const AppState& app);
 void ApplyWheelInput(AppState& app);            // применить накопленное колесо (главный поток)
@@ -494,6 +513,12 @@ void RegisterAllThumbs(AppState& app);
 void RegisterAllOvThumbs(AppState& app);
 void RebuildWindowList(AppState& app);
 void SyncWorldFromScreen(AppState& app);
+#ifdef INFINITE_DESKTOP_XREAL
+void LeaveShellVisible(AppState& app);
+void XrBeginGrip(AppState& app, HWND hitWindow, POINT pt);
+bool XrPanSuspended(AppState& app, bool leftDown);
+#endif
+void UpdateOverviewGrip(AppState& app, double cx, double cy);
 bool IsTracked(AppState& app, HWND h);
 bool IsTopLevelWindow(HWND h);
 bool IsShellDesktopWindow(HWND root);           // окно верхнего уровня — рабочий стол оболочки
@@ -509,6 +534,8 @@ void ParkPosition(const RECT& screen, LONG width, LONG height, int& x, int& y);
 int  PickFocusTarget(const std::vector<RECT>& worlds, int self, double ox, double oy, int dx, int dy);
 void PanBy(AppState& app, double dx, double dy);
 void GoHome(AppState& app);
+void ResetZoom(AppState& app);
+void FocusActiveWindow(AppState& app, HWND active);
 void FocusDir(AppState& app, int dx, int dy);
 void CenterOn(AppState& app, double wx, double wy);
 

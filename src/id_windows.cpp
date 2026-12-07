@@ -2,6 +2,9 @@
 // Часть InfiniteDesktop.
 
 #include "id_common.h"
+#ifdef INFINITE_DESKTOP_XREAL
+#include "id_xreal.h"
+#endif
 
 // ---------- Виртуальный экран ----------
 void UpdateVirtualScreen(AppState& app) {
@@ -278,12 +281,15 @@ static BOOL CALLBACK AddNewProc(HWND h, LPARAM) {
     if (app.hudVisible && app.previewsOn) RegisterThumb(app, *w);
     if (app.overview) {
         RegisterOvThumb(app, *w);
+        app.ovZ.erase(std::remove(app.ovZ.begin(), app.ovZ.end(), h),app.ovZ.end());
+        app.ovZ.insert(app.ovZ.begin(), h);
         RegisterOvBars(app);            // новое превью легло поверх панелей — вернуть их наверх
         app.ovLastBarP = -1;
     }
     // Окно активировали раньше, чем оно попало в список (развернули из свёрнутого с панели
     // задач), а его место на холсте — за кадром: подъезжаем, как к любому активированному.
     if (h == app.pendingFocus) {
+        if (GetForegroundWindow() == h) app.lastActiveWindow = h;
         app.pendingFocus = nullptr;
         if (!app.overview && GetForegroundWindow() == h && IsOffScreen(app, *w)) BringWindowIntoView(app, *w);
     }
@@ -318,6 +324,32 @@ static void ParkPos(const AppState& app, const TrackedWin& w, int& x, int& y) {
 
 struct Move { TrackedWin* w; int x, y; bool park; bool done; };
 
+#ifdef INFINITE_DESKTOP_XREAL
+void XrBeginGrip(AppState& app, HWND hitWindow, POINT pt) {
+    app.xrHeldWindow = app.xrMoveCandidate = nullptr;
+    if (!hitWindow || app.overview || app.glide) return;
+    HWND root = GetAncestor(hitWindow, GA_ROOT);
+    if (!IsTracked(app, root)) return;
+    DWORD_PTR hit = 0;
+    if (!SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 25, &hit)) return;
+    if (hit == HTCAPTION) app.xrHeldWindow = root;
+    // Custom title bars may return HTCLIENT and start a native move themselves.
+    if (hit == HTCLIENT) app.xrMoveCandidate = root;
+}
+
+bool XrPanSuspended(AppState& app, bool leftDown) {
+    if (!leftDown) app.xrHeldWindow = app.xrMoveCandidate = nullptr;
+    if (leftDown && app.moveSizeHwnd && app.moveSizeHwnd == app.xrMoveCandidate)
+        app.xrHeldWindow = app.moveSizeHwnd;
+    if (app.xrHeldWindow && (!IsWindow(app.xrHeldWindow) || !IsWindowVisible(app.xrHeldWindow)))
+        app.xrHeldWindow = nullptr;
+    const bool overviewGrip = app.overview && app.ovDragHwnd && GetCapture() == app.ov;
+    return app.hudDrag || app.dragging.load() ||
+        ((leftDown || app.moveSizeHwnd) && !app.xrHeldWindow && !overviewGrip);
+}
+#endif
+
 // Куда поставить окно при текущей камере. false — окно сейчас не двигаем.
 static bool PlanMove(AppState& app, TrackedWin& w, LONG cx, LONG cy, Move& m) {
     // Вьюпорт (виртуальный экран). Окна полностью вне него невидимы — двигать их каждый
@@ -326,7 +358,11 @@ static bool PlanMove(AppState& app, TrackedWin& w, LONG cx, LONG cy, Move& m) {
     const LONG vL = app.vsX, vT = app.vsY, vR = app.vsX + app.vsW, vB = app.vsY + app.vsH;
     if (!IsWindow(w.hwnd) || !IsTopLevelWindow(w.hwnd)) return false;   // стало дочерним — не наше
     if (!app.moveMaximized && IsZoomed(w.hwnd)) return false;   // режим «приклеены к монитору»
-    if (w.pinned) {                          // закреплённое окно не двигаем,
+    bool keepScreenPosition = w.pinned;
+#ifdef INFINITE_DESKTOP_XREAL
+    keepScreenPosition = keepScreenPosition || (w.hwnd == app.xrHeldWindow && !app.xrProjectedMove) || w.hwnd == app.moveSizeHwnd;
+#endif
+    if (keepScreenPosition) {                    // закреплённое или удерживаемое окно
         RECT r;                              // а его мир тянем за фактической позицией
         if (GetWindowRect(w.hwnd, &r)) {
             w.world.left   = r.left   + cx; w.world.top    = r.top    + cy;
@@ -473,17 +509,18 @@ int PickFocusTarget(const std::vector<RECT>& worlds, int self, double ox, double
 }
 
 void FocusDir(AppState& app, int dx, int dy) {
-    if (app.overview || app.wins.empty()) return;
+    if (app.wins.empty()) return;
     HWND fg = GetForegroundWindow();
     double ox = 0, oy = 0; bool fromWin = false;
     for (auto& w : app.wins) if (w.hwnd == fg) {
         ox = (w.world.left + w.world.right) / 2.0; oy = (w.world.top + w.world.bottom) / 2.0;
-        fromWin = true; break;
+        fromWin = !IsOffScreen(app, w);
+        break;
     }
     if (!fromWin) {
         fg = nullptr;
-        ox = app.camX + app.vsX + app.vsW / 2.0;
-        oy = app.camY + app.vsY + app.vsH / 2.0;
+        ox = app.overview ? OvWorldX(app, app.vsW / 2.0) : app.camX + app.vsX + app.vsW / 2.0;
+        oy = app.overview ? OvWorldY(app, app.vsH / 2.0) : app.camY + app.vsY + app.vsH / 2.0;
     }
     // Кандидаты — живые несвёрнутые окна; активное исключаем по индексу.
     std::vector<RECT> worlds; std::vector<TrackedWin*> cand; int self = -1;
@@ -496,6 +533,7 @@ void FocusDir(AppState& app, int dx, int dy) {
     if (pick < 0) return;
     TrackedWin* best = cand[pick];
     ForceForeground(best->hwnd);
+    if (app.overview) { FocusActiveWindow(app,best->hwnd); return; }
     // Показать целиком. WinEventProc подъезжает только к окнам, которых не видно
     // вовсе; здесь же пользователь явно попросил это окно — довезём и частично видимое.
     LONG cx = (LONG)llround(app.camX), cy = (LONG)llround(app.camY);
@@ -505,8 +543,49 @@ void FocusDir(AppState& app, int dx, int dy) {
     if (!whole) BringWindowIntoView(app, *best);
 }
 
-void PanBy(AppState& app, double dx, double dy) { app.targetX += dx; app.targetY += dy; }
-void GoHome(AppState& app) { app.targetX = 0; app.targetY = 0; }
+void PanBy(AppState& app, double dx, double dy) {
+    if (app.overview) { app.axCX -= dx * app.zoom; app.axCY -= dy * app.zoom; }
+    else { app.targetX += dx; app.targetY += dy; }
+}
+
+void ResetZoom(AppState& app) {
+    if (app.overview) {
+        const double x = app.vsW * 0.5, y = app.vsH * 0.5;
+        app.axWX = OvWorldX(app, x); app.axWY = OvWorldY(app, y);
+        app.axCX = x; app.axCY = y;
+        app.zoom = 1;
+        app.barP = 0;
+        app.ovLastZoom = -1;
+    }
+    app.zoomTarget = 1;
+}
+
+void FocusActiveWindow(AppState& app, HWND active) {
+    if (!IsTracked(app,active)) active = app.lastActiveWindow;
+    for (auto& w : app.wins) if (w.hwnd == active && IsWindow(active) && !IsIconic(active)) {
+        ResetZoom(app);
+        BringWindowIntoView(app,w);
+        if (app.overview) {
+            app.axWX = app.targetX + app.axCX + app.vsX;
+            app.axWY = app.targetY + app.axCY + app.vsY;
+        }
+        return;
+    }
+}
+void GoHome(AppState& app) {
+#ifdef INFINITE_DESKTOP_XREAL
+    CenterXreal();
+    app.camX = app.camY = 0;
+    app.zoomTarget = 1;
+    if (app.overview) {
+        app.axWX = app.axCX + app.vsX;
+        app.axWY = app.axCY + app.vsY;
+        app.zoom = 1;
+    }
+#endif
+    app.targetX = 0;
+    app.targetY = 0;
+}
 
 // Центрировать камеру на мировой точке (для клика по миникарте).
 void CenterOn(AppState& app, double wx, double wy) {

@@ -2,10 +2,24 @@
 // Часть InfiniteDesktop.
 
 #include "id_common.h"
+#ifdef INFINITE_DESKTOP_XREAL
+#include "id_xreal_pointer.h"
+#include "id_xreal.h"
+#include "id_xreal_room.h"
+#endif
 
 // ---------- Оконная процедура HUD ----------
 LRESULT CALLBACK HudProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+#ifdef INFINITE_DESKTOP_XREAL
+    lp = XrealPointer::CapturedClient(hwnd,msg,lp);
+#endif
     AppState& app = *g_app;
+#ifdef INFINITE_DESKTOP_XREAL
+    if (msg == WM_XR_GRIP) {
+        XrBeginGrip(app, reinterpret_cast<HWND>(wp), { (short)LOWORD(lp), (short)HIWORD(lp) });
+        return 0;
+    }
+#endif
     if (msg == WM_TRAY) { OnTrayMessage(app, wp, lp); return 0; }
     if (msg == WM_SHOWSETTINGS) {   // программу запустили второй раз — показываем, что она уже работает
         if (app.settings && !IsWindowVisible(app.settings)) OpenSettings(app);
@@ -57,8 +71,14 @@ LRESULT CALLBACK HudProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DISPLAYCHANGE: {
+#ifdef INFINITE_DESKTOP_XREAL
+        CloseXrealRoll();
+#endif
         // изменилась конфигурация мониторов
         UpdateVirtualScreen(app);
+#ifdef INFINITE_DESKTOP_XREAL
+        LeaveShellVisible(app);
+#endif
         LoadWallpaper(app);                        // перерисовать обои под новое разрешение
         PlaceHud(app);                             // миникарта — в свой угол новой раскладки
         if (app.ov) SetWindowPos(app.ov, HWND_TOPMOST, app.vsX, app.vsY, app.vsW, app.vsH,
@@ -94,6 +114,9 @@ LRESULT CALLBACK HudProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_SETTINGCHANGE:
+#ifdef INFINITE_DESKTOP_XREAL
+        if (wp == SPI_SETWORKAREA) LeaveShellVisible(app);
+#endif
         if (lp && !lstrcmpW((LPCWSTR)lp, L"Control Panel\\Desktop")) LoadWallpaper(app);
         if (lp && !lstrcmpW((LPCWSTR)lp, L"ImmersiveColorSet")) OnThemeChanged(app);   // светлая/тёмная, акцент
         break;
@@ -106,11 +129,19 @@ LRESULT CALLBACK HudProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app.settings) InvalidateRect(app.settings, nullptr, FALSE);
             return 0;
         }
+#ifdef INFINITE_DESKTOP_XREAL
+        if (wp == HK_ROOM) { ToggleXrealRoom(); return 0; }
+        if (wp == HK_ROOM_ANCHOR) { AimXrealRoom(); return 0; }
+        if (wp == XrPauseKey && XrealRoomActive()) { ToggleXrealRoom(); return 0; }
+        if (wp == XrPauseKey) { ToggleXreal(); return 0; }
+#endif
         switch (wp) {
         case HK_LEFT:    PanBy(app, -PAN_STEP, 0); break;
         case HK_RIGHT:   PanBy(app, PAN_STEP, 0); break;
         case HK_UP:      PanBy(app, 0, -PAN_STEP); break;
         case HK_DOWN:    PanBy(app, 0,  PAN_STEP); break;
+        case HK_ZOOM_RESET: ResetZoom(app); break;
+        case HK_ACTIVE: FocusActiveWindow(app, GetForegroundWindow()); break;
         case HK_HOME:    GoHome(app); break;
         case HK_REFRESH: RebuildWindowList(app); RepositionAll(app); break;
         case HK_MAP:     ToggleMinimap(app); break;    // общие с меню трея
@@ -210,6 +241,7 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     }
 
     if (event != EVENT_SYSTEM_FOREGROUND) return;
+    if (IsTracked(app, hwnd)) app.lastActiveWindow = hwnd;
     if (app.overview) return;   // в режиме обзора зум не трогаем
     GlideRestack(app);          // плавная панорама: активированное окно система подняла над слоем превью
     app.pendingFocus = nullptr;

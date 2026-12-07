@@ -100,7 +100,11 @@ static void RemoveTempConfigDir() {
     for (const wchar_t* f : { L"layout.txt", L"layout.txt.tmp", L"hotkeys.txt", L"marks.txt", L"ui.txt",
                               L"session.txt", L"wall.log" })
         DeleteFileW(ConfigPath(f).c_str());
+#ifdef INFINITE_DESKTOP_XREAL
+    RemoveDirectoryW((g_tmp + L"\\InfiniteDesktopXreal").c_str());
+#else
     RemoveDirectoryW((g_tmp + L"\\InfiniteDesktop").c_str());
+#endif
     RemoveDirectoryW(g_tmp.c_str());
 }
 static void WriteFileText(const wchar_t* name, const char* text) {
@@ -149,7 +153,10 @@ static void TestLayoutFile() {
         CHECK(in.saved[0].world.left == -5000 && in.saved[0].world.bottom == 720);
         CHECK(in.saved[0].cls == L"InfiniteDesktopTestWindow");
         CHECK(in.saved[0].title == L"First\twith tab");            // заголовок — остаток строки
-        CHECK(in.saved[0].exe == L"tests.exe");
+        wchar_t module[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        const wchar_t* name = wcsrchr(module, L'\\');
+        CHECK(name && _wcsicmp(in.saved[0].exe.c_str(), name + 1) == 0);
         CHECK(in.saved[1].world.left == 30000 && in.saved[1].world.top == -900);
         CHECK(in.saved[1].title == L"Second");
         CHECK(in.saved[2].title == L"Minimized one" && in.saved[2].world.left == 7);
@@ -417,7 +424,10 @@ static void TestOverviewDrag() {
     app.ov = CreateWindowExW(WS_EX_TOOLWINDOW, L"InfiniteDesktopTestOverview", L"", WS_POPUP, 0, 0, 2000, 1200,
                              nullptr, nullptr, c.hInstance, nullptr);   // скрытое: нужны только сообщения
     HWND target = MakeTestWindow(L"drag me", false);
+    HWND behind = MakeTestWindow(L"behind", false);
     app.wins.push_back(FakeWin(target, { 1000, 1000, 2000, 1800 }));
+    app.wins.push_back(FakeWin(behind, { 1000, 1000, 2000, 1800 }));
+    app.ovZ = {target,behind};
     app.overview = true;
     app.zoom = app.zoomTarget = 0.37;       // «неудобный» масштаб: 1 px курсора = 2,7 px мира
     app.axCX = app.axCY = 0; app.axWX = app.axWY = 0;   // клиент = мир * масштаб
@@ -444,6 +454,20 @@ static void TestOverviewDrag() {
 
     // Дрожание в пределах порога — это клик, а не перетаскивание: окно не двигается.
     RECT before = app.wins[0].world;
+    CHECK(app.wins[1].world.left == 1000 && app.wins[1].world.top == 1000);
+    app.ovZ = {target};
+    app.wins.pop_back();
+    DestroyWindow(behind);
+    app.vsW=1920; app.vsH=1080;
+    const auto centerX=OvWorldX(app,960), centerY=OvWorldY(app,540);
+    HudProc(nullptr,WM_HOTKEY,HK_ZOOM_RESET,0);
+    CHECK(app.zoom==1 && app.zoomTarget==1);
+    CHECK(std::abs(OvWorldX(app,960)-centerX)<1e-6 && std::abs(OvWorldY(app,540)-centerY)<1e-6);
+    app.lastActiveWindow=target;
+    FocusActiveWindow(app,nullptr);
+    CHECK(app.axWX-app.axCX-app.vsX==app.targetX && app.axWY-app.axCY-app.vsY==app.targetY);
+    app.zoom=app.zoomTarget=0.37;
+    app.axCX=app.axCY=app.axWX=app.axWY=0;
     DestroyWindow(target);                  // клик по закрытому окну ничего не делает — проверяем только сдвиг
     SendMessageW(app.ov, WM_LBUTTONDOWN, MK_LBUTTON, at(600, 500));
     SendMessageW(app.ov, WM_MOUSEMOVE, MK_LBUTTON, at(602, 501));
@@ -551,7 +575,269 @@ int BenchModes(int count, double seconds, int slowCount, int slowUs);
 int BenchGlide(int count, double seconds);
 int BenchReal(const std::wstring& outDir);
 
+#ifdef INFINITE_DESKTOP_XREAL
+#include "../xr/LookPan.h"
+static void TestXrealWindowPan() {
+    AppState app;
+    EnableDpiAwareness();
+    UpdateVirtualScreen(app);
+    HWND h = MakeTestWindow(L"XREAL window pan", false);
+    CHECK(h != nullptr);
+    if (!h) return;
+    const int left = app.vsX + 200, top = app.vsY + 100;
+    SetWindowPos(h, nullptr, left, top, 300, 240, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RECT before{}, after{};
+    GetWindowRect(h, &before);
+    app.wins.push_back(FakeWin(h, before));
+    LookPan view;
+    int x, y;
+    view.Step(0, 0, 1000, x, y);
+    view.Step(0.1, 0.05, 1000, x, y);
+    app.camX += x;
+    app.camY += y;
+    RepositionAll(app);
+    GetWindowRect(h, &after);
+    CHECK(after.left == before.left - 100 && after.top == before.top + 50);
+    view.Step(0, 0, 1000, x, y);
+    app.camX += x;
+    app.camY += y;
+    RepositionAll(app);
+    GetWindowRect(h, &after);
+    CHECK(EqualRect(&before, &after));
+    // An open settings window must not inhibit head motion.
+    app.settings = MakeTestWindow(L"XREAL settings visible", true);
+    CHECK(IsWindowVisible(app.settings) && !XrPanSuspended(app, false));
+    POINT caption{before.left + 40, before.top + GetSystemMetrics(SM_CYCAPTION) / 2 + 5};
+    XrBeginGrip(app, h, caption);
+    CHECK(app.xrHeldWindow == h && !XrPanSuspended(app, true));
+    app.camX = 120; app.camY = -30;
+    RepositionAll(app);
+    GetWindowRect(h, &after);
+    CHECK(EqualRect(&before, &after));
+    CHECK(app.wins[0].world.left == before.left + 120 && app.wins[0].world.top == before.top - 30);
+    XrPanSuspended(app, false);
+    app.camX = app.camY = 0;
+    RepositionAll(app);
+    GetWindowRect(h, &after);
+    CHECK(after.left == before.left + 120 && after.top == before.top - 30);
+    POINT client{after.left + 100, after.top + 100};
+    XrBeginGrip(app, h, client);
+    CHECK(XrPanSuspended(app, true));
+    InitDefaultKeys(app);
+    CHECK(app.keys[HK_HOME].mods == (MOD_CONTROL | MOD_ALT) && app.keys[HK_HOME].vk == 'H');
+    app.camX = app.targetX = 180; app.camY = app.targetY = -95;
+    app.overview = true; app.zoom = app.zoomTarget = 0.5;
+    GoHome(app);
+    CHECK(!app.camX && !app.camY && !app.targetX && !app.targetY);
+    CHECK(app.zoom == 1 && app.zoomTarget == 1 && app.axWX-app.axCX == app.vsX &&
+          app.axWY-app.axCY == app.vsY);
+    DestroyWindow(app.settings);
+    DestroyWindow(h);
+}
+int ProbeHorizon();
+int ProbeStart();
+#include "../src/id_xreal.h"
+#include "../src/id_xreal_pointer.h"
+bool GetXrealTestDisplay(RECT& monitor, RECT& work);
+int SampleProjectedWindow(POINT source, COLORREF expected, float angle);
+static POINT cornerDown;
+static bool cornerUp;
+static HWND cornerReceiver;
+static HWND cornerCaption;
+static LRESULT CALLBACK CornerTargetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_NCHITTEST && h == cornerCaption) return HTCAPTION;
+    if (m == WM_LBUTTONDOWN) { cornerReceiver = h; cornerDown = {short(LOWORD(l)), short(HIWORD(l))}; return 0; }
+    if (m == WM_LBUTTONUP) { cornerUp = true; return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+#include "xr/RoomGeometry.h"
+#include "../src/id_xreal_room.h"
+void RoomTestPose(const RoomPose& input);
+
+static int ProbeRoomScene() {
+    EnableDpiAwareness();
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    RECT monitor{}, work{};
+    if(!GetXrealTestDisplay(monitor,work)) {
+        void UsePrimaryRoomTestMonitor();
+        UsePrimaryRoomTestMonitor();
+        wprintf(L"No active glasses display; checking GPU on the primary monitor.\n");
+        if(!GetXrealTestDisplay(monitor,work)) return 1;
+    }
+    AppState app; g_app=&app; UpdateVirtualScreen(app);
+    LONG cx=(monitor.left+monitor.right)/2,cy=(monitor.top+monitor.bottom)/2;
+    constexpr COLORREF green=RGB(0,255,0);
+    HBRUSH brush=CreateSolidBrush(green);
+    WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.hbrBackground=brush;
+    cls.lpszClassName=L"InfiniteDesktopRoomProbe";cls.lpfnWndProc=CornerTargetProc;
+    RegisterClassW(&cls);
+    HWND h=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,
+        cx+95,cy-40,120,80,nullptr,nullptr,cls.hInstance,nullptr);
+    RECT orig{};GetWindowRect(h,&orig);app.wins.push_back(FakeWin(h,orig));
+    RoomPose pose{{},{0,0,0,1},1.2f,2.1f,0.5f,0.5f};
+    POINT saved{};GetCursorPos(&saved);
+    // Keep the pointer clear of the sampled pixels.
+    SetCursorPos(cx,cy+100);
+    RoomTestPose(pose);
+    auto sample=[&](LONG x,LONG y,COLORREF color){return !SampleProjectedWindow({x,y},color,0);};
+    bool ok=sample(cx+150,cy,green) && sample(cx+225,cy,RGB(0,0,0));
+    pose.position.z=-0.5f;RoomTestPose(pose);
+    ok=sample(cx+225,cy,green) && sample(cx+100,cy,RGB(0,0,0)) && ok;
+    pose.position.x=0.1f;RoomTestPose(pose);
+    const LONG moved=cx+LONG(std::lround(225-0.1f*pose.fx*(monitor.right-monitor.left)));
+    ok=sample(moved,cy,green) && ok;
+    POINT native{};HWND root=RoomPointerAt({moved,cy},nullptr,native);
+    bool hit=root==h && abs(native.x-(cx+150))<=1 && abs(native.y-cy)<=1;
+    HWND surface=XrealPointerLayer({moved,cy});
+    cornerReceiver=nullptr;cornerUp=false;
+    if(hit && surface) {
+        POINT p{moved,cy};ScreenToClient(surface,&p);
+        SendMessageW(surface,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(p.x,p.y));
+        SendMessageW(surface,WM_LBUTTONUP,0,MAKELPARAM(p.x,p.y));Pump(40);
+    }
+    bool clicked=cornerReceiver==h && cornerUp && abs(cornerDown.x-55)<=1 && abs(cornerDown.y-40)<=1;
+    // Anchor the selected window at a new physical point two metres in front.
+    pose.position={};RoomTestPose(pose);DrawXrealRoll(0);
+    AimXrealRoom();
+    pose.position.x=0.25f;
+    XMStoreFloat4(&pose.orientation,XMQuaternionRotationAxis(XMVectorSet(0,1,0,0),atan2f(0.25f,2.f)));
+    RoomTestPose(pose);DrawXrealRoll(0);AimXrealRoom();
+    pose.position={};pose.orientation={0,0,0,1};RoomTestPose(pose);
+    // Avoid the reticle itself when sampling.
+    bool anchored=sample(cx+12,cy+12,green) && sample(cx+150,cy,RGB(0,0,0));
+    pose.position.z=0.5f;RoomTestPose(pose);
+    anchored=anchored && sample(cx+31,cy+8,green) && sample(cx+48,cy+8,RGB(0,0,0));
+    ok=ok && anchored;
+    wprintf(L"Two-view placement and stepping back: %d\n",anchored);
+    RECT after{};GetWindowRect(h,&after);
+    wprintf(L"Room scene: black and projected window pixels=%d, input=%d, native rect stationary=%d\n",
+        ok,hit && clicked,EqualRect(&orig,&after));
+    ok=ok && hit && clicked && EqualRect(&orig,&after);
+    EndXrealRoom(); CloseXrealRoll();SetCursorPos(saved.x,saved.y);
+    DestroyWindow(h);UnregisterClassW(cls.lpszClassName,cls.hInstance);DeleteObject(brush);
+    g_app=nullptr;CoUninitialize();return ok?0:1;
+}
+
+static int ProbeCorner() {
+    EnableDpiAwareness();
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    AppState app; g_app=&app; UpdateVirtualScreen(app);
+    COLORREF color=RGB(0,255,0);
+    HBRUSH brush=CreateSolidBrush(color);
+    WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.hbrBackground=brush;
+    cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    cls.lpszClassName=L"InfiniteDesktopCornerTest"; cls.lpfnWndProc=CornerTargetProc;
+    RegisterClassW(&cls);
+    HWND h=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,
+        app.vsX+65,app.vsY+80,84,60,nullptr,nullptr,cls.hInstance,nullptr);
+    RECT monitor{}, work{};
+    POINT original{};
+    bool ok = h && GetXrealTestDisplay(monitor,work) && GetCursorPos(&original);
+    if (ok) {
+        const auto center = D2D1::Point2F((monitor.left+monitor.right)*0.5f,(monitor.top+monitor.bottom)*0.5f);
+        HWND anchor = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,LONG(center.x)-120,LONG(center.y)-60,84,60,
+            nullptr,nullptr,cls.hInstance,nullptr);
+        RECT anchorRect{};
+        GetWindowRect(anchor,&anchorRect);
+        app.wins.push_back(FakeWin(h, {}));
+        app.wins.push_back(FakeWin(anchor,anchorRect));
+        for (const float angle : {-25.f,25.f}) for (const LONG y : {work.top+18,work.bottom-19})
+            for (const LONG x : {work.left+18,work.right-19}) {
+                const auto unrotate = D2D1::Matrix3x2F::Rotation(-angle,center);
+                const auto p = unrotate.TransformPoint({float(x),float(y)});
+                const POINT world{LONG(std::lround(p.x)),LONG(std::lround(p.y))};
+                app.wins[0].world = {world.x-42,world.y-30,world.x+42,world.y+30};
+                app.wins[0].parkedOff = false;
+                SetCursorPos(LONG(center.x),LONG(center.y));
+                RepositionAll(app);
+                bool preview = !PtInRect(&work,world) && !SampleProjectedWindow(world,color,angle);
+                RECT parked{};
+                GetWindowRect(h,&parked);
+                bool steady = true;
+                for (int step=1;step<=12;++step) {
+                    LONG px = LONG(center.x + (x-center.x)*step/12);
+                    LONG py = LONG(center.y + (y-center.y)*step/12);
+                    SetCursorPos(px,py);
+                    Pump(12);
+                    DrawXrealRoll(angle);
+                    RECT observed{}, adjacent{};
+                    steady &= GetWindowRect(anchor,&observed) && EqualRect(&observed,&anchorRect) &&
+                        GetWindowRect(h,&adjacent) && EqualRect(&adjacent,&parked) &&
+                        !app.camX && !app.camY && !app.targetX && !app.targetY;
+                }
+                POINT at{};
+                bool hit = GetCursorPos(&at) && at.x == x && at.y == y && XrealPointerLayer(at);
+                // Sample beside the cursor so the pointer shape cannot mask the target color.
+                const float insideX = x < center.x ? 28.f : -28.f;
+                const float insideY = y < center.y ? 12.f : -12.f;
+                auto samplePoint = unrotate.TransformPoint({x+insideX,y+insideY});
+                bool painted = !SampleProjectedWindow({LONG(std::lround(samplePoint.x)),LONG(std::lround(samplePoint.y))},color,angle);
+                cornerDown = {-100,-100}; cornerUp = false;
+                cornerReceiver = nullptr;
+                GetCursorPos(&at);
+                if (hit && painted && at.x==x && at.y==y && XrealPointerLayer(at)) {
+                    INPUT click[2]{};
+                    click[0].type=click[1].type=INPUT_MOUSE;
+                    click[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN; click[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+                    SendInput(2,click,sizeof(INPUT));
+                    Pump(50);
+                }
+                bool clicked=cornerReceiver==h && cornerUp && abs(cornerDown.x-42)<=1 && abs(cornerDown.y-30)<=1;
+                wprintf(L"Corner (%ld,%ld) at %+.0f: preview=%d pointer=%d stationary=%d pixel=%d click=%d client=(%ld,%ld)\n",
+                        x,y,angle,preview,hit,steady,painted,clicked,cornerDown.x,cornerDown.y);
+                ok &= preview && hit && steady && painted && clicked;
+            }
+        // A projected caption drag should move only the grabbed window. Use the
+        // overlay's normal window procedure and a separate, stationary neighbour.
+        const POINT from{work.right-19, work.bottom-19};
+        const POINT to{from.x-64,from.y-32};
+        const auto inverse = D2D1::Matrix3x2F::Rotation(-25.f,center);
+        auto a = inverse.TransformPoint({float(from.x),float(from.y)});
+        auto b = inverse.TransformPoint({float(to.x),float(to.y)});
+        RECT initial = app.wins[0].world;
+        cornerCaption = h;
+        SetCursorPos(from.x,from.y);
+        Pump(20);
+        HWND surface = XrealPointerLayer(from);
+        if (surface && XrealPointerLayer(to) == surface) {
+            POINT localFrom=from, localTo=to;
+            ScreenToClient(surface,&localFrom); ScreenToClient(surface,&localTo);
+            SendMessageW(surface,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(localFrom.x,localFrom.y));
+            SendMessageW(surface,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(localTo.x,localTo.y));
+            SendMessageW(surface,WM_LBUTTONUP,0,MAKELPARAM(localTo.x,localTo.y));
+        }
+        RECT actualAnchor{};
+        bool moved = abs(app.wins[0].world.left-initial.left-(std::lround(b.x)-std::lround(a.x))) <= 1 &&
+            abs(app.wins[0].world.top-initial.top-(std::lround(b.y)-std::lround(a.y))) <= 1;
+        bool neighbor = GetWindowRect(anchor,&actualAnchor) && EqualRect(&actualAnchor,&anchorRect);
+        wprintf(L"Projected caption drag: grabbed window moved=%d, neighbour stationary=%d\n", moved, neighbor);
+        ok &= moved && neighbor && !app.xrProjectedMove && !app.xrHeldWindow;
+        cornerCaption = nullptr;
+        CloseXrealRoll();
+        DestroyWindow(anchor);
+        SetCursorPos(original.x,original.y);
+        ok &= app.camX==0 && app.camY==0 && app.targetX==0 && app.targetY==0;
+    }
+    int result = ok ? 0 : 1;
+    DestroyWindow(h); UnregisterClassW(cls.lpszClassName,cls.hInstance); DeleteObject(brush);
+    g_app=nullptr; CoUninitialize(); return result;
+}
+int TestXreal();
+int ProbeGlasses();
+int ProbeRoomTracking();
+#endif
 int wmain(int argc, wchar_t** argv) {
+#ifdef INFINITE_DESKTOP_XREAL
+    if (argc == 2 && !lstrcmpW(argv[1], L"--room-scene-probe")) return ProbeRoomScene();
+    if (argc == 2 && !lstrcmpW(argv[1], L"--room-probe")) return ProbeRoomTracking();
+    if (argc == 2 && !lstrcmpW(argv[1], L"--corner-probe")) return ProbeCorner();
+    if (argc == 2 && !lstrcmpW(argv[1], L"--start-probe")) return ProbeStart();
+    if (argc == 2 && !lstrcmpW(argv[1], L"--horizon-probe")) return ProbeHorizon();
+    if (argc == 2 && !lstrcmpW(argv[1], L"--probe")) return ProbeGlasses();
+    g_failed += TestXreal();
+#endif
     if (argc >= 7 && !lstrcmpW(argv[1], L"--dummy"))
         return DummyMain(_wtoi(argv[2]), _wtoi(argv[3]), _wtoi(argv[4]), _wtoi(argv[5]), _wtoi(argv[6]), argc > 7 ? _wtoi(argv[7]) : 0);
     if (argc == 3 && !lstrcmpW(argv[1], L"--shadow-calib")) return ShadowCalib(argv[2]);
@@ -566,6 +852,9 @@ int wmain(int argc, wchar_t** argv) {
                      argc > 4 ? _wtoi(argv[4]) : 0, argc > 5 ? _wtoi(argv[5]) : 0);
     if (argc == 4 && !lstrcmpW(argv[1], L"--shot")) return Shots((float)_wtof(argv[2]), argv[3]);
     UseTempConfigDir();
+#ifdef INFINITE_DESKTOP_XREAL
+    TestXrealWindowPan();
+#endif
     TestParkPosition();
     TestPickFocusTarget();
     TestMatchSavedLayout();

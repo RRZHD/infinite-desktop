@@ -10,7 +10,11 @@ std::wstring ConfigPath(const wchar_t* file) {
     wchar_t buf[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     std::wstring dir = (n && n < MAX_PATH) ? std::wstring(buf) : L".";
+#ifdef INFINITE_DESKTOP_XREAL
+    dir += L"\\InfiniteDesktopXreal";
+#else
     dir += L"\\InfiniteDesktop";
+#endif
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\" + file;
 }

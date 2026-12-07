@@ -60,6 +60,12 @@ void InitDefaultKeys(AppState& app) {
     app.keys[HK_UP]      = { MOD_CONTROL | MOD_ALT, VK_UP,    Tr(S_KEY_PAN_UP) };
     app.keys[HK_DOWN]    = { MOD_CONTROL | MOD_ALT, VK_DOWN,  Tr(S_KEY_PAN_DOWN) };
     app.keys[HK_HOME]    = { MOD_CONTROL | MOD_ALT, 'H',      Tr(S_KEY_HOME) };
+    app.keys[HK_ZOOM_RESET] = { MOD_CONTROL | MOD_ALT, '0', Tr(S_ZOOM_RESET) };
+    app.keys[HK_ACTIVE] = { MOD_CONTROL | MOD_ALT, 'A', Tr(S_ACTIVE) };
+#ifdef INFINITE_DESKTOP_XREAL
+    app.keys[HK_ROOM] = { MOD_CONTROL | MOD_ALT, 'B', Tr(S_ROOM) };
+    app.keys[HK_ROOM_ANCHOR] = { MOD_CONTROL | MOD_ALT, 'G', Tr(S_ROOM_ANCHOR) };
+#endif
     app.keys[HK_MAP]     = { MOD_CONTROL | MOD_ALT, 'M',      Tr(S_KEY_MAP) };
     app.keys[HK_REFRESH] = { MOD_CONTROL | MOD_ALT, 'R',      Tr(S_KEY_REFRESH) };
     app.keys[HK_QUIT]    = { MOD_CONTROL | MOD_ALT, 'Q',      Tr(S_KEY_QUIT) };
@@ -189,11 +195,13 @@ static UINT CurrentMods() {
 // («Запомнить место 1…9», «Перейти к месту 1…9»): настраиваются модификаторы, цифра
 // подразумевается (ряд или Num-блок). Иначе 9 мест заняли бы 18 рядов.
 // Представитель группы — её первый id (HK_MARK1 / HK_GOTO1).
-static int  RowCount() { return (HK_FOCUS_DOWN - HK_LEFT + 1) + 2; }
+static int  RowCount() { return (HK_FOCUS_DOWN - HK_LEFT + 1) + (HK_LAST-HK_ZOOM_RESET+1) + 2; }
 static int  RowId(int row) {
     int n = HK_FOCUS_DOWN - HK_LEFT + 1;
     if (row < n) return HK_LEFT + row;
-    return row == n ? HK_MARK1 : HK_GOTO1;
+    int index=row-n;
+    if(index<=HK_LAST-HK_ZOOM_RESET) return HK_ZOOM_RESET+index;
+    return index==HK_LAST-HK_ZOOM_RESET+1 ? HK_MARK1 : HK_GOTO1;
 }
 static bool IsGroup(int id) { return id == HK_MARK1 || id == HK_GOTO1; }
 static const wchar_t* RowName(AppState& app, int id) {
