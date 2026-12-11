@@ -553,8 +553,7 @@ void ResetZoom(AppState& app) {
         const double x = app.vsW * 0.5, y = app.vsH * 0.5;
         app.axWX = OvWorldX(app, x); app.axWY = OvWorldY(app, y);
         app.axCX = x; app.axCY = y;
-        app.zoom = 1;
-        app.barP = 0;
+        // Как при клике по фону, масштаб и панель задач плавно вернутся в FrameTick.
         app.ovLastZoom = -1;
     }
     app.zoomTarget = 1;
@@ -566,6 +565,9 @@ void FocusActiveWindow(AppState& app, HWND active) {
         ResetZoom(app);
         BringWindowIntoView(app,w);
         if (app.overview) {
+            // Переход к конкретному окну сразу показывает его в масштабе 1:1.
+            app.zoom = 1;
+            app.barP = 0;
             app.axWX = app.targetX + app.axCX + app.vsX;
             app.axWY = app.targetY + app.axCY + app.vsY;
         }

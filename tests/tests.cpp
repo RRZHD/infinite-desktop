@@ -458,13 +458,29 @@ static void TestOverviewDrag() {
     app.ovZ = {target};
     app.wins.pop_back();
     DestroyWindow(behind);
-    app.vsW=1920; app.vsH=1080;
-    const auto centerX=OvWorldX(app,960), centerY=OvWorldY(app,540);
-    HudProc(nullptr,WM_HOTKEY,HK_ZOOM_RESET,0);
-    CHECK(app.zoom==1 && app.zoomTarget==1);
-    CHECK(std::abs(OvWorldX(app,960)-centerX)<1e-6 && std::abs(OvWorldY(app,540)-centerY)<1e-6);
-    app.lastActiveWindow=target;
-    FocusActiveWindow(app,nullptr);
+    // Ctrl+Alt+0 начинает ту же анимацию, что и клик по пустому центру обзора.
+    app.vsW = 1920; app.vsH = 1080;
+    app.barP = 0.75;
+    const double centerX = OvWorldX(app, 960), centerY = OvWorldY(app, 540);
+    SendMessageW(app.ov, WM_LBUTTONDOWN, MK_LBUTTON, at(960, 540));
+    CHECK(app.ovDragHwnd == nullptr);
+    SendMessageW(app.ov, WM_LBUTTONUP, 0, at(960, 540));
+    const double clickZoom = app.zoom, clickTarget = app.zoomTarget, clickBar = app.barP;
+    CHECK(clickZoom == 0.37 && clickTarget == 1 && clickBar == 0.75);
+    app.axCX = app.axCY = app.axWX = app.axWY = 0;
+    app.zoomTarget = app.zoom;
+    app.ovLastZoom = app.zoom;
+    HudProc(nullptr, WM_HOTKEY, HK_ZOOM_RESET, 0);
+    CHECK(app.zoom == clickZoom && app.zoomTarget == clickTarget && app.barP == clickBar);
+    CHECK(std::abs(OvWorldX(app, 960) - centerX) < 1e-6 && std::abs(OvWorldY(app, 540) - centerY) < 1e-6);
+    // Повторное нажатие в середине перехода сохраняет текущий кадр.
+    app.zoom = 0.68; app.barP = 0.35;
+    HudProc(nullptr, WM_HOTKEY, HK_ZOOM_RESET, 0);
+    CHECK(app.zoom == 0.68 && app.zoomTarget == 1 && app.barP == 0.35);
+    CHECK(std::abs(OvWorldX(app, 960) - centerX) < 1e-6 && std::abs(OvWorldY(app, 540) - centerY) < 1e-6);
+    app.lastActiveWindow = target;
+    FocusActiveWindow(app, nullptr);
+    CHECK(app.zoom == 1 && app.zoomTarget == 1 && app.barP == 0);
     CHECK(app.axWX-app.axCX-app.vsX==app.targetX && app.axWY-app.axCY-app.vsY==app.targetY);
     app.zoom=app.zoomTarget=0.37;
     app.axCX=app.axCY=app.axWX=app.axWY=0;

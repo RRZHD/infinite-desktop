@@ -43,7 +43,7 @@ modes:
 
 ## Controls
 
-`Ctrl+Alt+0` returns to 1:1 around the center of the current view. `Ctrl+Alt+A` moves the camera to the active window, including a window already selected in the taskbar.
+`Ctrl+Alt+0` smoothly zooms back to 1:1, keeping the current view centered. `Ctrl+Alt+A` moves the camera to the active window, including a window already selected in the taskbar.
 
 All hotkeys are global and can be changed in the settings.
 
