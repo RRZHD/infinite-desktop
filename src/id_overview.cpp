@@ -938,6 +938,7 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app.ovDragHwnd = OvHitTest(app, cx, cy);   // окно под курсором или nullptr — фон
         app.ovDragLast.x = (LONG)cx; app.ovDragLast.y = (LONG)cy;
         app.ovDownPt = app.ovDragLast;
+        app.ovAltClick = (GetKeyState(VK_MENU) & 0x8000) != 0;
         app.ovDragMoved = false;
         // Точка захвата: за какое место окна его взяли (в мировых координатах). Дальше
         // окно ставится так, чтобы это место оставалось под курсором.
@@ -964,7 +965,7 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // терялись, и окно расходилось с курсором на несколько пикселей.
                 UpdateOverviewGrip(app, cx, cy);
             } else {
-                app.axCX += ddx; app.axCY += ddy;   // тащим фон => панорама обзора
+                app.axCX += ddx * app.nav.PanScale(); app.axCY += ddy * app.nav.PanScale();   // тащим фон => панорама обзора
             }
         }
         app.ovDragLast.x = (LONG)cx; app.ovDragLast.y = (LONG)cy;
@@ -972,12 +973,15 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CAPTURECHANGED:
         app.ovDragHwnd = nullptr;
+        app.ovAltClick = false;
         app.ovDragMoved = false;
         return 0;
     case WM_LBUTTONUP: {
+        if (GetCapture() != hwnd) return 0;
         bool moved = app.ovDragMoved;
+        bool focus = app.ovAltClick;
         HWND hit = app.ovDragHwnd;                 // окно, на котором нажали (или nullptr — фон)
-        if (GetCapture() == hwnd) ReleaseCapture();
+        ReleaseCapture();
         app.ovDragHwnd = nullptr; app.ovDragMoved = false;
         // Последнее движение могло прийти вместе с отпусканием, уже после кадра: без
         // перерисовки окно «доезжало» бы эти пиксели позже, при следующем изменении.
@@ -985,7 +989,8 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!moved) {
             double cx = (short)LOWORD(lp), cy = (short)HIWORD(lp);
             if (hit) {
-                ClickIntoWindow(app, hit, cx, cy, false);   // клик по окну — в само окно, зум остаётся
+                if (focus) ZoomToPreview(app, hit);
+                else ClickIntoWindow(app, hit, cx, cy, false);   // клик по окну — в само окно, зум остаётся
             } else {
                 // клик по фону => приблизить точку (по центру) и вернуться в 1:1
                 app.axWX = OvWorldX(app, cx); app.axCX = app.vsW / 2.0;
@@ -997,7 +1002,10 @@ LRESULT CALLBACK OvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_RBUTTONUP: {
         double cx = (short)LOWORD(lp), cy = (short)HIWORD(lp);
-        if (HWND hit = OvHitTest(app, cx, cy)) ClickIntoWindow(app, hit, cx, cy, true);   // ПКМ — тоже в окно
+        if (HWND hit = OvHitTest(app, cx, cy)) {
+            if (app.nav.rightZoom) ZoomToPreview(app, hit);
+            else ClickIntoWindow(app, hit, cx, cy, true);
+        }
         return 0;
     }
     }

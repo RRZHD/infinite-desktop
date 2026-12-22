@@ -17,7 +17,8 @@
 // Слой лежит в обычном z-слое, под окнами «поверх всех»: панель задач, миникарта и
 // такие окна остаются видны как есть (отслеживаемые окна «поверх всех» главный поток
 // двигает сам, каждый кадр). Неотслеживаемые окна (диалоги с владельцем, палитры) холст
-// и так не двигает — их превью стоят на месте.
+// и так не двигает — их превью стоят на месте. Исключение — накладки приложения,
+// например прозрачная рамка отдельным окном поверх основной поверхности.
 
 #include "id_common.h"
 
@@ -134,18 +135,52 @@ static BOOL CALLBACK GlideEnumProc(HWND h, LPARAM lp) {
     return TRUE;
 }
 
+// Для накладки берём смещение относительно настоящего владельца. Его позиция
+// может отставать от камеры на несколько кадров или быть на парковке. Диалоги
+// и самостоятельные палитры с вводом оставляем на месте.
+bool GlideOverlayWorld(const AppState& app, HWND popup, RECT& bounds) {
+    HWND owner = GetWindow(popup, GW_OWNER);
+    if (!owner || !(GetWindowLongW(popup, GWL_EXSTYLE) & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT))) return false;
+    for (const auto& w : app.wins) if (w.hwnd == owner && !w.glideFixed && !w.glideReal) {
+        RECT actual, overlap;
+        if (!GetWindowRect(owner, &actual) || !IntersectRect(&overlap, &actual, &bounds)) return false;
+        OffsetRect(&bounds, w.world.left - actual.left, w.world.top - actual.top);
+        return true;
+    }
+    return false;
+}
+
+static void UpdateGlideOverlays(AppState& app) {
+    const RECT viewport = { 0, 0, app.vsW, app.vsH };
+    for (auto& overlay : app.glideOverlays) {
+        DWM_THUMBNAIL_PROPERTIES p = {};
+        p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+        p.rcDestination = overlay.world;
+        OffsetRect(&p.rcDestination, -app.vsX - (LONG)llround(app.camX), -app.vsY - (LONG)llround(app.camY));
+        RECT clip;
+        p.fVisible = IntersectRect(&clip, &viewport, &p.rcDestination);
+        DwmUpdateThumbnailProperties(overlay.thumb, &p);
+    }
+}
+
 // Зарегистрировать превью снизу вверх по z-порядку (DWM кладёт их в порядке регистрации).
 // Отслеживаемые окна — в свои поля, их двигает UpdateOverview; остальные — неподвижные.
 static void RegisterGlideThumbs(AppState& app) {
     for (auto& w : app.wins) {
         w.thumbOv.reset(); w.thumbShadow.reset();
-        w.glideReal  = IsWindow(w.hwnd) && (GetWindowLongW(w.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        const LONG ex = GetWindowLongW(w.hwnd, GWL_EXSTYLE);
+        w.glideReal = (ex & WS_EX_TOPMOST) != 0;
+        // У таких окон нет обычной копии клиентской области в DWM. Перемещение
+        // источника одновременно с превью заставляет приложение пересобирать
+        // поверхность на каждом шаге. Под слоем оставляем источник неподвижным.
+        w.glideDeferred = !w.glideReal && (ex & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED)) != 0;
         // Холст не двигает закреплённые окна и (в обычном режиме) развёрнутые. Запоминаем
         // один раз: во время движения это не меняется, а спрашивать систему каждый кадр дорого.
         w.glideFixed = w.pinned || !IsWindow(w.hwnd) || !IsTopLevelWindow(w.hwnd) ||
                        (!app.moveMaximized && IsZoomed(w.hwnd));
     }
     app.glideStatic.clear();
+    app.glideOverlays.clear();
     std::vector<HWND> order;
     EnumWindows(GlideEnumProc, (LPARAM)&order);
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
@@ -157,6 +192,12 @@ static void RegisterGlideThumbs(AppState& app) {
         RECT r;
         if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))) && !GetWindowRect(h, &r)) continue;
         if (r.right <= r.left || r.bottom <= r.top) continue;
+        if (GlideOverlayWorld(app, h, r)) {
+            ScopedThumbnail t;
+            if (SUCCEEDED(DwmRegisterThumbnail(app.ov, h, t.put())))
+                app.glideOverlays.push_back({ std::move(t), r });
+            continue;
+        }
         if (r.right <= app.vsX || r.left >= app.vsX + app.vsW || r.bottom <= app.vsY || r.top >= app.vsY + app.vsH) continue;
         ScopedThumbnail t;
         if (FAILED(DwmRegisterThumbnail(app.ov, h, t.put()))) continue;
@@ -184,6 +225,7 @@ static void SyncGlideView(AppState& app) {
     app.axCX = 0; app.axCY = 0;
     app.axWX = (double)(app.vsX + cx);
     app.axWY = (double)(app.vsY + cy);
+    UpdateGlideOverlays(app);
 }
 
 // Слой — на самый верх обычного z-слоя (под окна «поверх всех»), подложка обоев — под него.
@@ -215,8 +257,8 @@ bool BeginGlide(AppState& app) {
     UpdateOverview(app);
     RenderOverview(app, app.ov);
     if (!app.ovRT) {                  // Direct2D недоступен — слой не из чего рисовать
-        for (auto& w : app.wins) { w.thumbOv.reset(); w.thumbShadow.reset(); w.glideReal = false; w.glideFixed = false; }
-        app.glideStatic.clear(); app.wallThumb.reset(); app.ovLiveBg = false;
+        for (auto& w : app.wins) { w.thumbOv.reset(); w.thumbShadow.reset(); w.glideDeferred = false; w.glideReal = false; w.glideFixed = false; }
+        app.glideOverlays.clear(); app.glideStatic.clear(); app.wallThumb.reset(); app.ovLiveBg = false;
         app.glide = false;
         return false;
     }
@@ -242,11 +284,21 @@ void EndGlide(AppState& app) {
     // поток мог оставить окно где угодно по дороге, пусть RepositionAll поставит каждое.
     for (auto& w : app.wins) { w.glideReal = false; w.glideFixed = false; w.parkedOff = false; }
     RepositionAll(app);
-    // Окна на местах и слой убран — в одной композиции: под слоем лежит ровно та же картинка.
+    // Дать композитору принять новые позиции до снятия слоя. Не задерживаем
+    // обычную панораму, если все её источники уже двигались в рабочем потоке.
+    bool wait = !app.glideOverlays.empty();
+    for (auto& w : app.wins) if (w.glideDeferred) {
+        w.glideDeferred = false;
+        if (w.pinned || w.parkedOff || !IsWindow(w.hwnd)) continue;
+        RedrawWindow(w.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        wait = true;
+    }
+    if (wait) DwmFlush();
     if (app.ovBack) ShowWindow(app.ovBack, SW_HIDE);
     ShowWindow(app.ov, SW_HIDE);
     for (auto& w : app.wins) { w.thumbOv.reset(); w.thumbShadow.reset(); }
     app.glideStatic.clear();
+    app.glideOverlays.clear();
     app.wallThumb.reset();
     app.ovLiveBg = false;
     app.glide = false;

@@ -209,7 +209,8 @@ void XrealPointer::Dispatch(HWND layer, UINT msg, WPARAM wp, POINT physical) {
         hit=pressed.window && !wheel ? pressed : Target(layer,source);
         if (pressed.window && !wheel) hit.screen = Native(hit.root,source);
     }
-    if (!room && HandleCanvasMouse(*g_app,msg,source,hit.window ? hit.window : GetShellWindow(),DWORD(wp))) {
+    if (!room && HandleCanvasMouse(*g_app,msg,source,hit.window ? hit.window : GetShellWindow(),DWORD(wp),
+                                   (wp & MK_CONTROL) != 0, (GetAsyncKeyState(VK_MENU) & 0x8000) != 0)) {
         if (msg == WM_MBUTTONDOWN) { canvasDrag = true; SetCapture(layer); }
         if (msg == WM_MBUTTONUP && canvasDrag) Finish(layer);
         return;

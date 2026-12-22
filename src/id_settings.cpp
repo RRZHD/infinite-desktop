@@ -16,13 +16,19 @@ void ApplyWin11Style(AppState& app, HWND hwnd) {
 
 static std::wstring UiCfgPath() { return ConfigPath(L"ui.txt"); }
 
-static void SaveUiCfg(AppState& app) {
+void SaveUiCfg(AppState& app) {
     std::ofstream f(UiCfgPath().c_str(), std::ios::binary | std::ios::trunc);
     if (f) {
         std::string s = "corner "  + std::to_string(app.corner) + "\n"
                       + "mmb "     + std::to_string(app.mmbAnywhere.load() ? 1 : 0) + "\n"
                       + "maxmove " + std::to_string(app.moveMaximized ? 1 : 0) + "\n"
-                      + "glide "   + std::to_string(app.glideEnabled ? 1 : 0) + "\n";
+                      + "glide "   + std::to_string(app.glideEnabled ? 1 : 0) + "\n"
+                      + "zoomPercent " + std::to_string(app.nav.zoomPercent) + "\n"
+                      + "panPercent " + std::to_string(app.nav.panPercent) + "\n"
+                      + "rightZoom " + std::to_string(app.nav.rightZoom) + "\n"
+                      + "hotOverview " + std::to_string(app.nav.hotOverview) + "\n"
+                      + "hotTasks " + std::to_string(app.nav.hotTasks) + "\n"
+                      + "edgeFocus " + std::to_string(app.nav.edgeFocus) + "\n";
         f.write(s.data(), s.size());
     }
 }
@@ -35,6 +41,12 @@ void LoadUiCfg(AppState& app) {
         if (key == "mmb")                        app.mmbAnywhere.store(v != 0);
         if (key == "maxmove")                    app.moveMaximized = (v != 0);
         if (key == "glide")                      app.glideEnabled = (v != 0);
+        if (key == "zoomPercent") app.nav.zoomPercent = std::clamp(v, 25, 300);
+        if (key == "panPercent")  app.nav.panPercent = std::clamp(v, 25, 300);
+        if (key == "rightZoom")   app.nav.rightZoom = v != 0;
+        if (key == "hotOverview") app.nav.hotOverview = v != 0;
+        if (key == "hotTasks")    app.nav.hotTasks = v != 0;
+        if (key == "edgeFocus")   app.nav.edgeFocus = v != 0;
     }
 }
 
@@ -275,8 +287,8 @@ bool ApplyCapture(AppState& app, UINT mods, UINT vk) {
 namespace {
 const float PAD = 16.f, HDR_H = 62.f, SEC_H = 48.f, ROW_H = 32.f, SW_H = 38.f;
 const float CTRL_W = 176.f, CTRL_H = 28.f, RAD = 8.f;
-enum { RK_SECTION, RK_HOTKEY, RK_CORNER, RK_SWITCH, RK_RESET, RK_STATUS };
-struct SetRow { int kind; int id; const wchar_t* title; float y, h; };
+enum { RK_SECTION, RK_HOTKEY, RK_CORNER, RK_SPEED, RK_SWITCH, RK_RESET, RK_STATUS };
+struct SetRow { int kind; int id; const wchar_t* title; float y, h; bool* toggle = nullptr; };
 struct SettingsLayout { std::vector<SetRow> rows; float contentH = 0; };
 
 SettingsLayout BuildLayout(AppState& app) {
@@ -293,6 +305,17 @@ SettingsLayout BuildLayout(AppState& app) {
     add(RK_SWITCH, 0, Tr(S_OPT_MMB), SW_H);
     add(RK_SWITCH, 1, Tr(S_OPT_MAXMOVE), SW_H);
     add(RK_SWITCH, 2, Tr(S_OPT_GLIDE), SW_H);
+    add(RK_SECTION, 0, Tr(S_NAV), SEC_H);
+    add(RK_SPEED, S_ZOOM_SPEED, Tr(S_ZOOM_SPEED), SW_H);
+    add(RK_SPEED, S_PAN_SPEED, Tr(S_PAN_SPEED), SW_H);
+    auto option = [&](StrId label, bool& value) {
+        add(RK_SWITCH, label, Tr(label), SW_H);
+        L.rows.back().toggle = &value;
+    };
+    option(S_RIGHT_ZOOM, app.nav.rightZoom);
+    option(S_HOT_OV, app.nav.hotOverview);
+    option(S_HOT_TASK, app.nav.hotTasks);
+    option(S_EDGE_FOCUS, app.nav.edgeFocus);
     y += 8;
     add(RK_RESET, 0, Tr(S_RESET), 40.f);
     if (!app.status.empty()) add(RK_STATUS, 0, nullptr, 24.f);
@@ -376,8 +399,25 @@ static void RenderSettings(AppState& app, HWND hwnd) {
             }
             break;
         }
+        case RK_SPEED: {
+            UiText(rt, br, app.fmtBody.Get(), r.title, label, T.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            const int speed = r.id == S_ZOOM_SPEED ? app.nav.zoomPercent : app.nav.panPercent;
+            std::wstring value = std::to_wstring(speed) + L"%";
+            auto box = SegRect(W, r, 1);
+            box.right = SegRect(W, r, 2).right;
+            UiText(rt, br, app.fmtCtrl.Get(), value.c_str(), box, T.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (int i : {0, 3}) {
+                auto button = SegRect(W, r, i);
+                UiFillRR(rt, br, button, RAD, T.control, 1.0f);
+                UiStrokeRR(rt, br, button, RAD, T.border, 1.0f, 1.f);
+                bool limit = i ? speed >= 300 : speed <= 25;
+                UiText(rt, br, app.fmtCtrl.Get(), i ? L"+" : L"−", button,
+                       limit ? T.muted : T.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            break;
+        }
         case RK_SWITCH: {
-            bool on = (r.id == 0) ? app.mmbAnywhere.load() : (r.id == 1) ? app.moveMaximized : app.glideEnabled;
+            bool on = r.toggle ? *r.toggle : (r.id == 0) ? app.mmbAnywhere.load() : (r.id == 1) ? app.moveMaximized : app.glideEnabled;
             UiText(rt, br, app.fmtBody.Get(), r.title, D2D1_RECT_F{ PAD, r.y, W - PAD - 50.f, r.y + r.h }, T.text, DWRITE_TEXT_ALIGNMENT_LEADING);
             D2D1_RECT_F s = SwitchRect(W, r);
             if (on) UiFillRR(rt, br, s, 11.f, T.accent, 1.0f);
@@ -418,7 +458,11 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEWHEEL: {
         int d = (short)HIWORD(wp);
-        app.setScroll = max(0, min(MaxScroll(app, hwnd), app.setScroll - d / WHEEL_DELTA * 48));
+        // Сохраняем мелкие шаги тачпада, в том числе при прокрутке до навигации.
+        if (d) {
+            int amount = max(1, abs(d) * 48 / WHEEL_DELTA);
+            app.setScroll = std::clamp(app.setScroll + (d < 0 ? amount : -amount), 0, MaxScroll(app, hwnd));
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -439,14 +483,25 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for (int i = 0; i < 4; ++i)
                     if (In(SegRect(W, r, i), x, y)) { app.corner = i; PlaceHud(app); SaveUiCfg(app); }
                 break;
+            case RK_SPEED:
+                for (int i : {0, 3}) if (In(SegRect(W, r, i), x, y)) {
+                    int& speed = r.id == S_ZOOM_SPEED ? app.nav.zoomPercent : app.nav.panPercent;
+                    speed = std::clamp(speed + (i ? 25 : -25), 25, 300);
+                    SaveUiCfg(app);
+                }
+                break;
             case RK_SWITCH:   // переключается вся строка — цель крупнее
-                if (r.id == 0) app.mmbAnywhere.store(!app.mmbAnywhere.load());
+                if (r.toggle) { *r.toggle = !*r.toggle; app.edge = {}; }
+                else if (r.id == 0) app.mmbAnywhere.store(!app.mmbAnywhere.load());
                 else if (r.id == 1) { app.moveMaximized = !app.moveMaximized; RepositionAll(app); }
                 else { app.glideEnabled = !app.glideEnabled; app.glideBroken = false; }
                 SaveUiCfg(app);
                 break;
             case RK_RESET:
                 if (In(ResetRect(r), x, y)) {
+                    app.nav = {};
+                    app.edge = {};
+                    SaveUiCfg(app);
                     InitDefaultKeys(app);
                     UnregisterAllHotkeys(app); RegisterAllHotkeys(app); SaveHotkeys(app);
                     app.status = FirstFailedText(app);

@@ -348,6 +348,135 @@ static void TestWheelInput() {
     CHECK(app.targetX == 100 * TP_WHEEL && app.targetY == 50 * TP_WHEEL);
 }
 
+static void TestNavigation() {
+    Section(L"navigation settings, modifiers and fractional deltas");
+    AppState app;
+    WriteFileText(L"ui.txt", "corner 3\nglide 0\n");
+    LoadUiCfg(app);
+    CHECK(app.corner == 3 && !app.glideEnabled && app.nav.zoomPercent == 100);
+    CHECK(!app.nav.hotOverview && !app.nav.hotTasks && app.nav.edgeFocus && !app.nav.rightZoom);
+    app.nav = { 150, 25, true, true, true, false };
+    SaveUiCfg(app);
+    AppState copy;
+    LoadUiCfg(copy);
+    CHECK(copy.nav.zoomPercent == 150 && copy.nav.panPercent == 25);
+    CHECK(copy.nav.hotTasks && copy.nav.hotOverview && copy.nav.rightZoom && !copy.nav.edgeFocus);
+    CHECK(!copy.glideEnabled && copy.corner == 3);
+    WriteFileText(L"ui.txt", "zoomPercent -10\npanPercent 999\n");
+    LoadUiCfg(copy);
+    CHECK(copy.nav.zoomPercent == 25 && copy.nav.panPercent == 300);
+
+    ScopedWindow window(MakeTestWindow(L"wheel target", false));
+    auto wheel = [&](int delta, bool ctrl, bool alt) {
+        return HandleCanvasMouse(app, WM_MOUSEWHEEL, {-250, 375}, window, MAKELONG(0, delta), ctrl, alt);
+    };
+    CHECK(!wheel(-120, false, false) && !wheel(-120, true, false));
+    CHECK(!WheelInputPending(app));
+    CHECK(wheel(-120, true, true) && wheel(-40, false, true));
+    ApplyWheelInput(app);
+    CHECK(fabs(app.zoomTarget - pow(ZOOM_STEP, -3)) < 1e-9);
+    CHECK(app.zoom == 1 && app.axCX == -250 && app.axCY == 375);
+    CHECK(wheel(120, false, true));
+    ApplyWheelInput(app);
+    CHECK(app.zoomTarget == 1);
+    CHECK(!HandleCanvasMouse(app, WM_MBUTTONDOWN, {10,20}, window, 0, false, false));
+    CHECK(HandleCanvasMouse(app, WM_MBUTTONDOWN, {10,20}, window, 0, false, true));
+    CHECK(wheel(-120, true, true) && !WheelInputPending(app));
+    HandleCanvasMouse(app, WM_MOUSEMOVE, {11,18}, window, 0, false, true);
+    ApplyDragInput(app);
+    CHECK(app.camX == -0.75 && app.camY == 1.5);
+    HandleCanvasMouse(app, WM_MOUSEMOVE, {12,18}, window, 0, false, false);
+    CHECK(HandleCanvasMouse(app, WM_MBUTTONUP, {12,18}, window, 0, false, false));
+    ApplyDragInput(app);
+    CHECK(!app.dragging && app.camX == -1 && app.targetX == app.camX);
+    app.overview = true;
+    app.settings = window;
+    CHECK(!wheel(20, false, false) && !WheelInputPending(app));
+    app.settings = nullptr;
+    const double x = app.axCX, y = app.axCY;
+    CHECK(wheel(20, false, false));
+    ApplyWheelInput(app);
+    CHECK(app.axCX == x && app.axCY == y + 5 * TP_WHEEL);
+    CHECK(HandleCanvasMouse(app, WM_MBUTTONDOWN, {12,18}, window, 0, true, false));
+    HandleCanvasMouse(app, WM_MOUSEMOVE, {16,18}, window, 0, true, false);
+    ApplyDragInput(app);
+    CHECK(app.axCX == x + 1 && app.camX == -1);
+}
+
+static void TestEdges() {
+    Section(L"monitor edges, dwell, drag suppression and rearming");
+    using A = EdgeAction;
+    Navigation nav;
+    EdgeGesture gesture;
+    const RECT screen = {-1920, -100, 0, 980};
+    auto step = [&](POINT p, DWORD now, bool alt = false, bool blocked = false) {
+        return gesture.Update(nav, screen, p, alt, blocked, now);
+    };
+    POINT inside{-800, 300}, tl{-1920,-100}, tr{-1,-100};
+    step(inside, 0);
+    CHECK(step(tl, 10) == A::None && step(tl, 300) == A::None);
+    nav.hotOverview = nav.hotTasks = true;
+    CHECK(step(tl, 500) == A::None && step(tl, 600) == A::None);
+    CHECK(step(tl, 700) == A::Overview);
+    CHECK(step(tl, 1200) == A::None && step(tl, 1500, true) == A::None);
+    step(inside, 2000);
+    step(tr, 2100);
+    CHECK(step(tr, 2300) == A::Tasks);
+    for (auto item : { std::pair<POINT,A>{{-1920,10}, A::Left}, {{-1,300}, A::Right},
+                       {{-800,-100}, A::Up}, {{-500,979}, A::Down} }) {
+        step(inside, 0);
+        CHECK(step(item.first, 20, true) == A::None);
+        CHECK(step(item.first, 250, true) == item.second);
+        CHECK(step(item.first, 600, true) == A::None);
+    }
+    step(inside, 0);
+    step(tl, 10, true, true);
+    CHECK(step(tl, 30) == A::None && step(tl, 330) == A::None);
+    step(inside, 0);
+    step(tr, 20, true);
+    CHECK(step(tr, 240, true) == A::Right);
+    step(inside, 0);
+    step(tr, 10, true);
+    CHECK(step(tr, 20, false) == A::None && step(tr, 450) == A::None);
+    nav.edgeFocus = false;
+    step(inside, 0);
+    step(tr, 20, true);
+    CHECK(step(tr, 240, true) == A::None);
+}
+
+static void TestGlideSurfaces() {
+    Section(L"glide overlays track their owner, independent dialogs stay fixed");
+    AppState app;
+    app.vsW = 1920; app.vsH = 1080;
+    ScopedWindow owner(MakeTestWindow(L"surface", false));
+    RECT r = {};
+    CHECK(GetWindowRect(owner, &r));
+    ScopedWindow panel(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+        WS_POPUP, r.left, r.top, 80, 60, owner, nullptr, GetModuleHandleW(nullptr), nullptr));
+    ScopedWindow dialog(CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Dialog",
+        WS_POPUP, r.left, r.top, 80, 60, owner, nullptr, GetModuleHandleW(nullptr), nullptr));
+    CHECK(panel && dialog);
+    RECT world = r;
+    OffsetRect(&world, 450, -100);
+    app.wins.push_back(FakeWin(owner, world));
+    auto& w = app.wins.front();
+    RECT overlay = {r.left + 5, r.top + 10, r.left + 85, r.top + 70};
+    CHECK(!GlideOverlayWorld(app, dialog, overlay));
+    w.glideFixed = true;
+    CHECK(!GlideOverlayWorld(app, panel, overlay));
+    w.glideFixed = false;
+    CHECK(GlideOverlayWorld(app, panel, overlay));
+    CHECK(overlay.left == world.left + 5 && overlay.top == world.top + 10);
+    std::vector<GlideMove> moves;
+    w.glideDeferred = true;
+    app.camX = 25; app.camY = -7;
+    PlanGlideMoves(app, moves);
+    CHECK(moves.empty());
+    w.glideDeferred = false;
+    PlanGlideMoves(app, moves);
+    CHECK(moves.size() == 1 && moves[0].x == world.left - 25 && moves[0].y == world.top + 7);
+}
+
 // ---------- Тень окна ----------
 static void TestShadowBitmap() {
     Section(L"window shadow matches the measured Windows shadow");
@@ -478,6 +607,33 @@ static void TestOverviewDrag() {
     HudProc(nullptr, WM_HOTKEY, HK_ZOOM_RESET, 0);
     CHECK(app.zoom == 0.68 && app.zoomTarget == 1 && app.barP == 0.35);
     CHECK(std::abs(OvWorldX(app, 960) - centerX) < 1e-6 && std::abs(OvWorldY(app, 540) - centerY) < 1e-6);
+    // ПКМ и Alt+ЛКМ задают плавный перелёт, не сдвигая первый кадр.
+    app.nav.rightZoom = true;
+    app.zoomTarget = app.zoom;
+    const double px = OvClientX(app, before.left + 200), py = OvClientY(app, before.top + 200);
+    SendMessageW(app.ov, WM_RBUTTONUP, 0, at((int)px, (int)py));
+    CHECK(app.zoom == 0.68 && app.zoomTarget == 1 && app.barP == 0.35);
+    CHECK(fabs(OvClientX(app, before.left + 200) - px) < 1e-6);
+    CHECK(fabs(OvClientY(app, before.top + 200) - py) < 1e-6);
+    CHECK(fabs(app.axWX - app.axCX - app.vsX - app.targetX) < 1e-6);
+    CHECK(fabs(app.axWY - app.axCY - app.vsY - app.targetY) < 1e-6);
+    app.nav.rightZoom = false;
+    app.zoomTarget = app.zoom;
+    BYTE originalKeys[256] = {}, keys[256] = {};
+    CHECK(GetKeyboardState(originalKeys));
+    CopyMemory(keys, originalKeys, sizeof(keys));
+    keys[VK_MENU] = keys[VK_LMENU] = 0x80;
+    CHECK(SetKeyboardState(keys));   // только очередь этого тестового потока
+    SendMessageW(app.ov, WM_LBUTTONDOWN, MK_LBUTTON, at((int)px, (int)py));
+    CHECK(app.ovAltClick);
+    CHECK(SetKeyboardState(originalKeys));   // Alt отпустили раньше кнопки мыши
+    SendMessageW(app.ov, WM_LBUTTONUP, 0, at((int)px, (int)py));
+    CHECK(app.zoomTarget == 1 && app.zoom == 0.68);
+    app.zoomTarget = app.zoom;
+    SendMessageW(app.ov, WM_LBUTTONDOWN, MK_LBUTTON, at((int)px, (int)py));
+    ReleaseCapture();
+    SendMessageW(app.ov, WM_LBUTTONUP, 0, at((int)px, (int)py));
+    CHECK(app.zoomTarget == app.zoom);
     app.lastActiveWindow = target;
     FocusActiveWindow(app, nullptr);
     CHECK(app.zoom == 1 && app.zoomTarget == 1 && app.barP == 0);
@@ -534,6 +690,77 @@ static bool SavePng(AppState& app, HWND hwnd, const std::wstring& path) {
     return SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
 }
 
+// Интерактивная проверка DWM на собственных окнах. Измеряем только пиксели
+// белой панели и её чёрной накладки, чужие окна в список перемещения не входят.
+static int ProbeGlide() {
+    EnableDpiAwareness();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    {
+        AppState app;
+        g_app = &app;
+        app.hudVisible = false;
+        app.vsX = 100; app.vsY = 100; app.vsW = 600; app.vsH = 300;
+        InitGraphics(app);
+        auto hi = GetModuleHandleW(nullptr);
+        WNDCLASSW c = {};
+        c.hInstance = hi; c.lpfnWndProc = OvProc; c.lpszClassName = L"IDTestGlide";
+        RegisterClassW(&c);
+        ScopedWindow layer(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            c.lpszClassName, L"", WS_POPUP, 100, 100, 600, 300, nullptr, nullptr, hi, nullptr));
+        app.ov = layer;
+        c.lpfnWndProc = DefWindowProcW;
+        c.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        c.lpszClassName = L"IDTestPaper";
+        RegisterClassW(&c);
+        ScopedWindow owner(CreateWindowExW(WS_EX_LAYERED, c.lpszClassName, L"", WS_POPUP,
+            160, 160, 340, 140, nullptr, nullptr, hi, nullptr));
+        SetLayeredWindowAttributes(owner, 0, 255, LWA_ALPHA);
+        // SS_BLACKRECT использует системную тень, цвет зависит от темы.
+        c.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        c.lpszClassName = L"IDTestOverlay";
+        RegisterClassW(&c);
+        ScopedWindow panel(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"",
+            WS_POPUP, 280, 190, 50, 60, owner, nullptr, hi, nullptr));
+        ShowWindow(owner, SW_SHOWNOACTIVATE);
+        ShowWindow(panel, SW_SHOWNOACTIVATE);
+        SetWindowPos(owner, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Pump(120);
+        app.wins.push_back(FakeWin(owner, {160,160,500,300}));
+        CHECK(owner && panel && layer && BeginGlide(app));
+        if (app.glide) {
+            CHECK(app.wins[0].glideDeferred && app.wins[0].thumbOv && !app.glideOverlays.empty());
+            // В рабочем режиме слой показывает также посторонние окна. Порядок
+            // их активации не должен закрывать цветовые метки теста.
+            app.glideStatic.clear();
+            SetWindowPos(layer, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            Pump(100);
+            CHECK(WindowFromPoint({305,220}) == layer);
+            for (int dx : {0, 90, -90, 0}) {
+                app.camX = -dx;
+                GlideFrame(app);
+                Pump(45); DwmFlush(); DwmFlush();
+                HDC screen = GetDC(nullptr);
+                COLORREF ink = GetPixel(screen, 305 + dx, 220);
+                COLORREF paper = GetPixel(screen, dx ? 305 : 395, 220);
+                ReleaseDC(nullptr, screen);
+                wprintf(L"offset %d, overlay %06lx, background %06lx\n", dx, ink, paper);
+                CHECK(ink != CLR_INVALID && GetRValue(ink) < 32 && GetGValue(ink) < 32 && GetBValue(ink) < 32);
+                CHECK(paper != CLR_INVALID && GetRValue(paper) > 220 && GetGValue(paper) > 220 && GetBValue(paper) > 220);
+            }
+            app.camX = -40;
+            EndGlide(app);
+            RECT r = {};
+            CHECK(GetWindowRect(owner, &r) && r.left == 200);
+            CHECK(!app.wins[0].glideDeferred && app.glideOverlays.empty());
+        }
+        StopGlideMover(app);
+        app.wins.clear();
+    }
+    g_app = nullptr;
+    CoUninitialize();
+    return g_failed ? 1 : 0;
+}
+
 static int Shots(float scale, const std::wstring& dir) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     {
@@ -571,6 +798,9 @@ static int Shots(float scale, const std::wstring& dir) {
         Pump(600);
         bool a = SavePng(app, app.settings, dir + L"\\settings.png");
         bool b = SavePng(app, app.hud, dir + L"\\minimap.png");
+        SendMessageW(app.settings, WM_MOUSEWHEEL, MAKEWPARAM(0, -100 * WHEEL_DELTA), 0);
+        Pump(150);
+        CHECK(SavePng(app, app.settings, dir + L"\\navigation.png"));
         RECT sr, hr; GetWindowRect(app.settings, &sr); GetWindowRect(app.hud, &hr);
         wprintf(L"scale %.2f: settings %dx%d (%s), minimap %dx%d (%s)\n", scale,
                 (int)(sr.right - sr.left), (int)(sr.bottom - sr.top), a ? L"saved" : L"FAILED",
@@ -866,6 +1096,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && !lstrcmpW(argv[1], L"--bench"))   // --bench [windows] [seconds] [slow windows] [slow microseconds]
         return Bench(argc > 2 ? _wtoi(argv[2]) : 12, argc > 3 ? _wtof(argv[3]) : 4.0,
                      argc > 4 ? _wtoi(argv[4]) : 0, argc > 5 ? _wtoi(argv[5]) : 0);
+    if (argc == 2 && !lstrcmpW(argv[1], L"--glide-probe")) return ProbeGlide();
     if (argc == 4 && !lstrcmpW(argv[1], L"--shot")) return Shots((float)_wtof(argv[2]), argv[3]);
     UseTempConfigDir();
 #ifdef INFINITE_DESKTOP_XREAL
@@ -879,6 +1110,9 @@ int wmain(int argc, wchar_t** argv) {
     TestMarksFile();
     TestSessionFile();
     TestWheelInput();
+    TestNavigation();
+    TestEdges();
+    TestGlideSurfaces();
     TestOverviewDrag();
     TestShadowBitmap();
     TestWindowKeepsPlace();

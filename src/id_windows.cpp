@@ -463,7 +463,7 @@ void PlanGlideMoves(AppState& app, std::vector<GlideMove>& out) {
     // закреплено или приклеено, запомнено при входе (glideFixed); живо ли окно, проверит
     // сам рабочий поток.
     for (auto& w : app.wins) {
-        if (w.glideReal || w.glideFixed) continue;
+        if (w.glideReal || w.glideFixed || w.glideDeferred) continue;
         int x = w.world.left - cx, y = w.world.top - cy;
         int r = w.world.right - cx, b = w.world.bottom - cy;
         if (r <= vL || x >= vR || b <= vT || y >= vB) ParkPos(app, w, x, y);
@@ -546,6 +546,25 @@ void FocusDir(AppState& app, int dx, int dy) {
 void PanBy(AppState& app, double dx, double dy) {
     if (app.overview) { app.axCX -= dx * app.zoom; app.axCY -= dy * app.zoom; }
     else { app.targetX += dx; app.targetY += dy; }
+}
+
+// Подбираем неподвижную точку зума по двум условиям: текущая картинка не
+// меняется в момент клика, а при z=1 камера оказывается точно у выбранного окна.
+void ZoomToPreview(AppState& app, HWND hit) {
+    if (!app.overview || !IsWindow(hit) || IsIconic(hit)) return;
+    for (const auto& w : app.wins) if (w.hwnd == hit) {
+        BringWindowIntoView(app, w);
+        const double x = app.targetX + app.vsX, y = app.targetY + app.vsY;
+        const double remaining = 1.0 - app.zoom;
+        app.axCX = remaining > 0.001 ? OvClientX(app, x) / remaining : 0;
+        app.axCY = remaining > 0.001 ? OvClientY(app, y) / remaining : 0;
+        app.axWX = x + app.axCX;
+        app.axWY = y + app.axCY;
+        app.zoomTarget = 1.0;
+        app.ovLastZoom = -1;
+        ForceForeground(hit);
+        return;
+    }
 }
 
 void ResetZoom(AppState& app) {

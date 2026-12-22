@@ -118,21 +118,7 @@ static bool FrameTick(AppState& app, double dt) {
 #endif
     ApplyWheelInput(app);   // колесо и тачпад, накопленные hook-потоком
     bool dragging = app.dragging.load(std::memory_order_acquire);
-    long dragDx = app.dragDeltaX.exchange(0, std::memory_order_acq_rel);
-    long dragDy = app.dragDeltaY.exchange(0, std::memory_order_acq_rel);
-    if (dragDx || dragDy) {
-        if (app.overview) {
-            // В обзоре СКМ двигает сам зум-вид (якорь).
-            app.axCX += dragDx;
-            app.axCY += dragDy;
-        } else {
-            // «Рука»: окна следуют за курсором, значит камера идёт в обратную сторону.
-            app.camX -= dragDx;
-            app.camY -= dragDy;
-            app.targetX = app.camX;
-            app.targetY = app.camY;
-        }
-    }
+    ApplyDragInput(app);
 
     double kz = 1.0 - pow(1.0 - ZOOM_EASE, dt * 60.0);   // эквивалент при 60 Гц
     if (fabs(app.zoomTarget - app.zoom) > 0.001) app.zoom += (app.zoomTarget - app.zoom) * kz;
@@ -437,7 +423,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR args, int) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         double dt = (double)(now.QuadPart - prev.QuadPart) / (double)qf.QuadPart;
-        bool active = app.dragging.load(std::memory_order_acquire) || app.overview || app.glide ||
+        // Выбор у края может начать анимацию после простоя. Проверяем до
+        // вычисления active, чтобы первый кадр получил то же ограничение dt.
+        PollScreenEdges(app);
+        bool active = app.dragDeltaX.load() || app.dragDeltaY.load() ||
+                      app.dragging.load(std::memory_order_acquire) || app.overview || app.glide ||
                       app.moveSizeHwnd != nullptr ||          // тащат окно — карта следит покадрово
                       fabs(app.targetX - app.camX) > 0.5 || fabs(app.targetY - app.camY) > 0.5 ||
                       fabs(app.zoomTarget - app.zoom) > 0.001 || WheelInputPending(app);

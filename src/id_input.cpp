@@ -4,6 +4,7 @@
 #include "id_common.h"
 #ifdef INFINITE_DESKTOP_XREAL
 #include "id_xreal_pointer.h"
+#include "id_xreal_room.h"
 #endif
 
 // ---------- Что под курсором ----------
@@ -76,17 +77,118 @@ bool WheelInputPending(const AppState& app) {
            app.wheelPanY.load(std::memory_order_relaxed) != 0;
 }
 
+void ApplyDragInput(AppState& app) {
+    double dragDx = app.nav.PanScale() * app.dragDeltaX.exchange(0, std::memory_order_acq_rel);
+    double dragDy = app.nav.PanScale() * app.dragDeltaY.exchange(0, std::memory_order_acq_rel);
+    if (dragDx || dragDy) {
+        if (app.overview) {
+            // В обзоре СКМ двигает сам зум-вид (якорь).
+            app.axCX += dragDx;
+            app.axCY += dragDy;
+        } else {
+            // «Рука»: окна следуют за курсором, значит камера идёт в обратную сторону.
+            app.camX -= dragDx;
+            app.camY -= dragDy;
+            app.targetX = app.camX;
+            app.targetY = app.camY;
+        }
+    }
+}
+
 void ApplyWheelInput(AppState& app) {
     long z = app.wheelZoom.exchange(0, std::memory_order_acq_rel);
     if (z) {
         long long packed = app.wheelZoomPt.load(std::memory_order_acquire);
         POINT pt = { (LONG)(packed >> 32), (LONG)(int)(packed & 0xFFFFFFFFLL) };
         // Несколько шагов колеса между кадрами складываются в один множитель.
-        DoZoomFactor(app, pow(ZOOM_STEP, (double)z / (double)WHEEL_DELTA), pt);
+        DoZoomFactor(app, pow(ZOOM_STEP, z * (app.nav.zoomPercent / 100.0) / WHEEL_DELTA), pt);
     }
     long px = app.wheelPanX.exchange(0, std::memory_order_acq_rel);
     long py = app.wheelPanY.exchange(0, std::memory_order_acq_rel);
-    if (px || py) PanWheel(app, (double)px, (double)py);
+    if (px || py) PanWheel(app, px * app.nav.PanScale(), py * app.nav.PanScale());
+}
+
+// Требуем входа с внутренней части монитора и короткой остановки у края.
+// Пока курсор не отошёл от края, нет повторов и смены действия при отпускании Alt.
+EdgeAction EdgeGesture::Update(const Navigation& nav, RECT screen, POINT pt, bool alt, bool blocked, DWORD now) {
+    using A = EdgeAction;
+    const LONG l = pt.x - screen.left, r = screen.right - 1 - pt.x;
+    const LONG t = pt.y - screen.top, b = screen.bottom - 1 - pt.y;
+    if (min(min(l, r), min(t, b)) >= 8) {
+        armed = true;
+        pending = A::None;
+        return A::None;
+    }
+    if (!armed) return A::None;
+    if (blocked || !PtInRect(&screen, pt)) {
+        *this = {};
+        return A::None;
+    }
+    A action = A::None;
+    if (alt && nav.edgeFocus) {
+        if (l <= 1) action = A::Left;
+        else if (r <= 1) action = A::Right;
+        else if (t <= 1) action = A::Up;
+        else if (b <= 1) action = A::Down;
+    } else if (!alt && t < 4) {
+        if (l < 4 && nav.hotOverview) action = A::Overview;
+        if (r < 4 && nav.hotTasks) action = A::Tasks;
+    }
+    if (pending != A::None && action != pending) {
+        // Отпускание Alt в верхнем углу не должно запускать Win+Tab.
+        *this = {};
+        return A::None;
+    }
+    if (action != pending) {
+        pending = action;
+        since = now;
+    }
+    if (action == A::None || now - since < 180) return A::None;
+    *this = {};
+    return action;
+}
+
+void PollScreenEdges(AppState& app) {
+    if (!app.nav.hotOverview && !app.nav.hotTasks && !app.nav.edgeFocus) return;
+    DWORD now = GetTickCount();
+    if (now - app.lastEdgePoll < 30) return;
+    app.lastEdgePoll = now;
+#ifdef INFINITE_DESKTOP_XREAL
+    if (XrealRoomActive()) { app.edge = {}; return; }
+#endif
+    POINT pt;
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetCursorPos(&pt) || !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONULL), &mi)) {
+        app.edge = {};
+        return;
+    }
+    auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    bool blocked = app.dragging.load() || app.moveSizeHwnd || GetCapture() || down(VK_LBUTTON) ||
+                   down(VK_RBUTTON) || down(VK_MBUTTON) || down(VK_CONTROL) || down(VK_SHIFT) ||
+                   down(VK_LWIN) || down(VK_RWIN);
+    switch (app.edge.Update(app.nav, mi.rcMonitor, pt, down(VK_MENU), blocked, now)) {
+    case EdgeAction::Overview:
+        if (!app.overview && app.zoomTarget == 1) {
+            POINT center = { mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left) / 2,
+                             mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 2 };
+            DoZoomFactor(app, 0.5, center);
+        }
+        break;
+    case EdgeAction::Tasks: {
+        INPUT keys[4] = {};
+        for (auto& key : keys) key.type = INPUT_KEYBOARD;
+        keys[0].ki.wVk = keys[3].ki.wVk = VK_LWIN;
+        keys[1].ki.wVk = keys[2].ki.wVk = VK_TAB;
+        keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, keys, sizeof(INPUT));
+        break;
+    }
+    case EdgeAction::Left:  FocusDir(app, -1, 0); break;
+    case EdgeAction::Right: FocusDir(app, 1, 0); break;
+    case EdgeAction::Up:    FocusDir(app, 0, -1); break;
+    case EdgeAction::Down:  FocusDir(app, 0, 1); break;
+    default: break;
+    }
 }
 
 // Разбудить главный поток: в покое он спит до следующего сообщения, а атомарная запись
@@ -96,17 +198,16 @@ static void WakeMain(AppState& app) {
 }
 
 // ---------- Глобальный hook СКМ/колеса ----------
-bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data) {
+bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data, bool ctrl, bool alt) {
     switch (msg) {
     case WM_MBUTTONDOWN: {
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        // Панораму берём над пустым столом / в обзоре / по Ctrl+СКМ — либо везде,
+        // Панораму берём над пустым столом / в обзоре / по Ctrl или Alt+СКМ — либо везде,
         // если включён режим «СКМ в любом окне» (настройки). Иначе над окном
         // приложения (Blender, браузер) СКМ уходит в само приложение.
         // Исключение для режима «в любом окне» — панель задач: средний клик по её
         // кнопкам (новый экземпляр, закрытие, моды Windhawk) должен доходить до неё.
         bool anywhere = app.mmbAnywhere.load(std::memory_order_relaxed) && !IsTaskbar(under);
-        if (app.overview || ctrl || anywhere || IsDesktopClass(app, under)) {
+        if (app.overview || ctrl || alt || anywhere || IsDesktopClass(app, under)) {
             app.dragDeltaX.store(0, std::memory_order_relaxed);
             app.dragDeltaY.store(0, std::memory_order_relaxed);
             app.dragging.store(true, std::memory_order_release);
@@ -121,25 +222,26 @@ bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data
             auto last = app.lastMouse.exchange((ULONGLONG(DWORD(at.x)) << 32) | DWORD(at.y));
             int dx = at.x - LONG(last >> 32);
             int dy = at.y - LONG(last);
-            app.dragDeltaX.fetch_add(dx, std::memory_order_relaxed);
-            app.dragDeltaY.fetch_add(dy, std::memory_order_relaxed);
+            const int speed = alt ? 3 : 1;
+            app.dragDeltaX.fetch_add(dx * speed, std::memory_order_relaxed);
+            app.dragDeltaY.fetch_add(dy * speed, std::memory_order_relaxed);
             // НЕ поглощаем move — иначе системный курсор замирает на месте.
         }
         break;
     case WM_MOUSEWHEEL: {
         if (app.dragging.load(std::memory_order_acquire)) return 1;   // во время панорамы СКМ колесо не зумит
         int delta = (short)HIWORD(data);
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         bool inOverview = app.overview;
         bool onDesk = inOverview || IsDesktopClass(app, under);
-        if (!onDesk) break;                              // внутри приложения — обычная прокрутка
+        if (!alt && (!onDesk || (under && under == app.settings))) break;
         // Колесо мыши отправляет >= WHEEL_DELTA на клик. Мелкая дельта тачпада — панорама.
         bool mouseWheel = (abs(delta) >= WHEEL_DELTA);
-        if (ctrl || mouseWheel) {                        // зум
+        if (ctrl || alt || mouseWheel) {                        // зум
             if (under) app.zoomSrc.store(under, std::memory_order_relaxed);   // для wall.log
-            long long packed = ((long long)at.x << 32) | (unsigned int)at.y;
+            long long packed = (ULONGLONG(DWORD(at.x)) << 32) | DWORD(at.y);
             app.wheelZoomPt.store(packed, std::memory_order_release);
-            app.wheelZoom.fetch_add(delta, std::memory_order_acq_rel);
+            // Ctrl+Alt — обычный зум поверх приложений. Один Alt ускоряет даже мелкие шаги.
+            app.wheelZoom.fetch_add(delta * (alt && !ctrl ? 3 : 1), std::memory_order_acq_rel);
         } else {
             app.wheelPanY.fetch_add(delta, std::memory_order_relaxed);   // 2 пальца верт. => панорама
         }
@@ -195,7 +297,10 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp) {
         HWND under = nullptr;
         if (wp == WM_MBUTTONDOWN || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL)
             under = WindowFromPoint(m->pt);
-        if (HandleCanvasMouse(app, UINT(wp), m->pt, under, m->mouseData)) return 1;
+        bool ctrl = (wp == WM_MBUTTONDOWN || wp == WM_MOUSEWHEEL) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+        bool alt = (wp == WM_MBUTTONDOWN || wp == WM_MOUSEWHEEL || app.dragging.load()) &&
+                   (GetAsyncKeyState(VK_MENU) & 0x8000);
+        if (HandleCanvasMouse(app, UINT(wp), m->pt, under, m->mouseData, ctrl, alt)) return 1;
     }
     return CallNextHookEx(app.mouseHook, code, wp, lp);
 }

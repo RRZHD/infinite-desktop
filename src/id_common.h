@@ -106,6 +106,7 @@ struct TrackedWin {
     bool            shadowDark = false;         // …и как для окна с тёмным заголовком
     bool            parkedOff = false; // окно физически выставлено за кадром (отсечка RepositionAll)
     bool            noBatch = false;   // само правит позицию в WM_WINDOWPOSCHANGING — двигать отдельно, не в пакете
+    bool            glideDeferred = false; // поверхность DirectComposition двигаем один раз при выходе
     bool            glideReal = false; // в плавной панораме остаётся настоящим (окно «поверх всех»)
     bool            glideFixed = false;// в плавной панораме стоит на месте (закреплено или развёрнуто и приклеено)
     POINT           parkedPos = {};    // куда именно поставили при парковке (детекция чужих сдвигов)
@@ -135,6 +136,11 @@ const double BAR_EASE = 0.25;   // сглаживание ухода/возвр�
 
 // ---------- Плавная панорама ----------
 // Цель для рабочего потока: куда поставить настоящее окно.
+struct GlideOverlay {
+    ScopedThumbnail thumb;
+    RECT world;
+};
+
 struct GlideMove { HWND hwnd; int x, y; };
 // Рабочий поток, двигающий настоящие окна, пока главный рисует кадры из превью. Системный
 // вызов перемещения дорог (доли миллисекунды на окно) и ждёт чужой поток — в цикле кадров
@@ -184,7 +190,9 @@ enum StrId {
     S_KEY_REFRESH, S_KEY_QUIT, S_KEY_PREVIEW, S_KEY_PIN, S_KEY_FOCUS_LEFT, S_KEY_FOCUS_RIGHT,
     S_KEY_FOCUS_UP, S_KEY_FOCUS_DOWN, S_MARK_FMT, S_GOTO_FMT, S_MARK_GROUP, S_GOTO_GROUP,
     S_ERR_NEED_DIGIT, S_ERR_TAKEN, S_ERR_SYSTEM_TAKEN, S_SEC_HOTKEYS, S_SEC_MARKS, S_SEC_BEHAVIOR, S_OPT_CORNER,
-    S_OPT_MMB, S_OPT_MAXMOVE, S_OPT_GLIDE, S_RESET, S_SETTINGS_TITLE, S_SETTINGS_HINT, S_CAP_KEYS, S_CAP_DIGIT,
+    S_OPT_MMB, S_OPT_MAXMOVE, S_OPT_GLIDE,
+    S_NAV, S_ZOOM_SPEED, S_PAN_SPEED, S_RIGHT_ZOOM, S_HOT_OV, S_HOT_TASK, S_EDGE_FOCUS,
+    S_RESET, S_SETTINGS_TITLE, S_SETTINGS_HINT, S_CAP_KEYS, S_CAP_DIGIT,
     S_TRAY_TIP, S_MENU_SETTINGS, S_MENU_MAP, S_MENU_PREVIEW, S_MENU_REFRESH, S_MENU_EXIT,
     S_MAP_TIP, S_OV_HINT_FMT, S_ZOOM_RESET, S_ACTIVE,
 #ifdef INFINITE_DESKTOP_XREAL
@@ -231,6 +239,20 @@ struct WinKeyId { std::wstring exe, cls, title; };
 // Всё изменяемое состояние собрано в один объект и передаётся в функции по ссылке.
 // Единственный экземпляр создаётся в wWinMain. Некопируем/неперемещаем
 // (содержит std::atomic и RAII-обёртки) — это намеренно.
+struct Navigation {
+    int zoomPercent = 100, panPercent = 100;
+    bool rightZoom = false, hotOverview = false, hotTasks = false, edgeFocus = true;
+    double PanScale() const { return panPercent / 100.0; }
+};
+
+enum class EdgeAction { None, Overview, Tasks, Left, Right, Up, Down };
+struct EdgeGesture {
+    EdgeAction pending = EdgeAction::None;
+    DWORD since = 0;
+    bool armed = false;
+    EdgeAction Update(const Navigation& nav, RECT screen, POINT pt, bool alt, bool blocked, DWORD now);
+};
+
 struct AppState {
 
     std::vector<TrackedWin> wins;
@@ -250,6 +272,9 @@ struct AppState {
     // Читается из hook-потока мыши — поэтому atomic. Цена выбора: СКМ в приложениях
     // (орбита в Blender, автопрокрутка в браузере) достаётся холсту.
     std::atomic_bool mmbAnywhere = false;
+    Navigation nav;
+    EdgeGesture edge;
+    DWORD lastEdgePoll = 0;
     // Развёрнутые окна двигаются с холстом (иначе — приклеены к монитору и панорама
     // под ними визуально стоит). При выходе такие окна пересобираются на ближайшем мониторе.
     bool moveMaximized = false;
@@ -311,6 +336,7 @@ struct AppState {
     bool glideBroken = false;              // слой создать не удалось — работаем по-старому
     double framePeriod = 1.0 / 60.0;       // период обновления монитора, с (задаёт wWinMain)
     double glideBudget = 0.4;              // доля периода, которую рабочий поток двигает окна за кадр
+    std::vector<GlideOverlay> glideOverlays; // вспомогательные поверхности, привязанные к окну
     std::vector<ScopedThumbnail> glideStatic;   // превью неотслеживаемых окон (диалоги и т.п.) — стоят на месте
     GlideMover mover;
     double        zoom = 1.0;              // текущий масштаб обзора (<=1)
@@ -323,6 +349,7 @@ struct AppState {
     POINT         ovDownPt = {};           // где нажали — от неё считается порог начала перетаскивания
     double        ovGrabX = 0, ovGrabY = 0;   // точка захвата окна: мировое смещение курсора от его угла
     bool          ovDragMoved = false;
+    bool          ovAltClick = false;
     // ---- Direct2D: обзор рисуется на GPU ----
     // Device-independent (живут весь процесс):
     Microsoft::WRL::ComPtr<ID2D1Factory>          d2dFactory;
@@ -405,7 +432,9 @@ inline double OvWorldY(const AppState& app, double cy)  { return app.axWY + (cy 
 // Только межмодульный API: используемое в одном файле объявлено static в нём же
 // и сюда не вынесено.
 // id_input.cpp — колёсный зум и глобальный хук мыши ( MouseProc нужен id_procs.cpp )
-bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data);
+bool HandleCanvasMouse(AppState& app, UINT msg, POINT at, HWND under, DWORD data, bool ctrl, bool alt);
+void PollScreenEdges(AppState& app);
+void ApplyDragInput(AppState& app);
 LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp);
 bool WheelInputPending(const AppState& app);
 void ApplyWheelInput(AppState& app);            // применить накопленное колесо (главный поток)
@@ -450,6 +479,7 @@ const std::vector<ShadowLayer>& ShadowLayers(bool active, bool dark);
 void BuildShadowBitmap(int W, int H, bool active, bool dark, double scale, std::vector<DWORD>& px,
                        int& srcW, int& srcH, RECT& pad);
 // id_glide.cpp — плавная панорама (слой превью + рабочий поток для настоящих окон)
+bool GlideOverlayWorld(const AppState& app, HWND popup, RECT& bounds);
 bool BeginGlide(AppState& app);
 void GlideFrame(AppState& app);                 // кадр: превью на места и показ (ждёт vblank)
 void EndGlide(AppState& app);                   // настоящие окна на места, слой убрать
@@ -477,6 +507,7 @@ void EnableDpiAwareness();
 float MonitorScale(const AppState& app, HMONITOR hm);   // DPI монитора / 96
 // id_settings.cpp — стиль Win11, размещение миникарты, горячие клавиши, окно настроек
 void ApplyWin11Style(AppState& app, HWND hwnd);
+void SaveUiCfg(AppState& app);
 void LoadUiCfg(AppState& app);
 void PlaceHud(AppState& app);
 void InitDefaultKeys(AppState& app);
@@ -534,6 +565,7 @@ void ParkPosition(const RECT& screen, LONG width, LONG height, int& x, int& y);
 int  PickFocusTarget(const std::vector<RECT>& worlds, int self, double ox, double oy, int dx, int dy);
 void PanBy(AppState& app, double dx, double dy);
 void GoHome(AppState& app);
+void ZoomToPreview(AppState& app, HWND hit);
 void ResetZoom(AppState& app);
 void FocusActiveWindow(AppState& app, HWND active);
 void FocusDir(AppState& app, int dx, int dy);

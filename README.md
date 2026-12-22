@@ -52,6 +52,10 @@ All hotkeys are global and can be changed in the settings.
 | **Pan the canvas** | Hold the **middle mouse button** over empty desktop and drag; **two-finger swipe** on a touchpad; horizontal wheel over empty desktop |
 | Pan when the desktop is covered by windows | **`Ctrl` + middle button** anywhere, even over an application window |
 | **Zoom out** | **Mouse wheel** or **touchpad pinch** over empty desktop (or `Ctrl+wheel`) |
+| Zoom over any application | `Ctrl+Alt+wheel` |
+| Fast zoom or pan (3×) | `Alt+wheel` or `Alt` + middle-button drag |
+| Centre a preview at 1:1 | `Alt+left-click` in overview, or right-click if enabled |
+| Focus a neighbour | Hold `Alt` and move to the left, right, top or bottom edge |
 | Pan in steps | `Ctrl+Alt+Arrows` |
 | Home (camera to 0,0) | `Ctrl+Alt+H` |
 | Show/hide the minimap | `Ctrl+Alt+M` |
@@ -90,7 +94,15 @@ The **settings window** opens from the tray icon or from the **⚙** button on t
   windows and the real windows settle into place when the motion ends (see
   [Smooth panning](#smooth-panning)). On by default; turn it off to move the real windows
   every frame as before.
-- **Reset to defaults.**
+- **Navigation.** Adjust zoom and pan speeds independently from 25% to 300%. Pan speed
+  applies to mouse and touchpad movement. Window dragging and head tracking keep their
+  original sensitivity. By default, right-click in overview goes to the application.
+  Enable **Right-click to zoom to a preview** to focus and centre it instead.
+- **Screen edges.** Alt navigation is on by default. You can enable either top corner
+  independently. Top left opens overview at 50%, top right opens Windows Task View
+  (`Win+Tab`). Pause at the edge for about 0.2 seconds. Move back inside the monitor
+  before triggering another action. Dragging suppresses these gestures.
+- **Reset to defaults** restores the shortcuts and navigation options.
 
 Colours follow Windows: the system accent colour and the light or dark app theme. A
 theme change is picked up immediately.
@@ -138,7 +150,7 @@ Precision touchpad gestures arrive as wheel events. Over empty desktop:
 - **Two-finger swipe** pans the canvas in both axes.
 - **Pinch** zooms.
 
-Over an application window these gestures are not intercepted, so scrolling and zooming
+Over an application window without `Alt`, these gestures are not intercepted, so scrolling and zooming
 inside applications work as usual. A mouse wheel is told apart from a touchpad by step
 size: a wheel notch zooms, a small touchpad delta pans.
 
@@ -157,7 +169,7 @@ screen edge is treated as a bar.
 
 In the overview:
 
-- **Click (left or right) on something inside a window** presses it without leaving the
+- **By default, a left or right click on a control** presses it without leaving the
   overview. Buttons, menus and focus work; after a click the keyboard goes to that window.
 - **Click on the background** returns to 1:1, centred on that point.
 - **Drag a preview** to move the window on the canvas.
@@ -197,6 +209,10 @@ With smooth panning on, the app does this while the canvas moves:
   at the monitor's refresh rate with any number of windows.
 - A worker thread moves the real windows underneath in the background, so their content
   stays live and they are already close when the motion stops.
+- Overlays follow their owner in the preview. Layered windows and windows without
+  a redirection bitmap move once at the end to avoid moving the source and preview
+  simultaneously. Run `tests\tests.exe --glide-probe` on an interactive desktop to
+  check for trails using a test window.
 - When the motion ends, every window is put exactly in place and the layer is removed.
 
 The taskbar, the minimap and always-on-top windows stay above the layer and look as
